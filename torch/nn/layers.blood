@@ -115,6 +115,13 @@ pub trait SequenceModel {
     /// Continues from the state in `cache`, and leaves the new state there for `Cache.commit`.
     fn run(m: Self, mut t: torch.Tape, x: torch.Var, mut cache: torch.Cache) -> torch.Var fails { torch.ShapeError }
 
+    /// The output of `run` at the last time only, as `[batch, 1, outputs]`, for models that can compute it
+    /// with less work. Leaves the same state in `cache` as `run`.
+    fn run_last(m: Self, mut t: torch.Tape, x: torch.Var, mut cache: torch.Cache) -> torch.Var fails { torch.ShapeError } {
+        let out = SequenceModel.run(m, mut t, x, mut cache)?
+        t.narrow(out, 1, -1, 1)?
+    }
+
     /// Runs a whole sequence from its beginning.
     fn forward(m: Self, mut t: torch.Tape, x: torch.Var) -> torch.Var fails { torch.ShapeError } {
         let cache = torch.Cache.new()

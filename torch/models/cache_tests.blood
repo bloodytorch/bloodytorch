@@ -51,6 +51,20 @@ test "cached generation matches recomputing, for every kind of model" {
     assert cache_matches(move q, move lstm, mut rng)?
 }
 
+test "next_logits runs the last block's feed-forward part for the last position only" {
+    let rng = std.rand.seeded(2)
+    let p = torch.Params.new()
+    let body = Decoder.new(mut p, "decoder", TransformerConfig { width: 4, heads: 2, layers: 2, context: 3 }, mut rng)
+    let model = LanguageModel.new<Decoder>(mut p, 5, 4, move body, mut rng)
+    let t = p.tape()
+    let _ = model.next_logits(mut t, [1, 2, 3], mut torch.Cache.new())?
+    let positions: Vec<u64> = []
+    for i in 0..t.ops().len() {
+        if t.ops()[i] is .Activate { .. } { positions.push(t.shape(torch.Var { id: t.param_count() + i })[1]) }
+    }
+    assert positions == [3, 1]
+}
+
 test "a cached encoder-decoder matches recomputing" {
     let rng = std.rand.seeded(5)
     let p = torch.Params.new()

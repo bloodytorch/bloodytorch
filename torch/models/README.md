@@ -57,11 +57,13 @@ come from a user or a file.
 at `Q8_0`, as llama.cpp does; `storage_types` and `store_weights_as` choose per parameter.
 `generate_with` takes your own cache, such as `torch.Cache.with_dtype(.BF16)`. Training stored
 weights fails with `torch.ShapeError.Stored`.
+
 ## Your own sequence model
 
 Implement `SequenceModel.run`, which maps `[batch, time, width]` to the same shape and keeps its
 state in the `torch.Cache`. An output may depend only on inputs up to its own time. `LanguageModel`
-then gives you training and cached generation. `run_sequence` in `torch/nn/recurrent.blood` is the
+then gives you training and cached generation. Implement `run_last` too if your model can compute the
+last output alone with less work; generation uses it. `run_sequence` in `torch/nn/recurrent.blood` is the
 shortest example.
 
 ## Files

@@ -65,14 +65,17 @@ pub fn Attention.forward(a: Attention, mut t: torch.Tape, x: torch.Var, source: 
     attend(a, mut t, q, k, v, mask)?
 }
 
-/// Causal self-attention that continues from the keys and values in `cache`.
-priv fn attend_cached(a: Attention, mut t: torch.Tape, x: torch.Var, mut cache: torch.Cache) -> torch.Var fails { torch.ShapeError } {
+/// Causal self-attention that continues from the keys and values in `cache`. With `last_only`, only the
+/// last position of `x` asks, and the result has one position.
+priv fn attend_cached(a: Attention, mut t: torch.Tape, x: torch.Var, mut cache: torch.Cache, last_only: bool) -> torch.Var fails { torch.ShapeError } {
     let start = cache.len()
-    let q = project(a.query, mut t, x, a.heads)?
+    let asking = if last_only { last_position(mut t, x)? } else { x }
+    let first_query = start + t.shape(x)[1] - t.shape(asking)[1]
+    let q = project(a.query, mut t, asking, a.heads)?
     let k = project(a.key, mut t, x, a.kv_heads)?
     let v = project(a.value, mut t, x, a.kv_heads)?
     if a.rotary is .Some(base) {
-        q = t.rotary(q, start, base)?
+        q = t.rotary(q, first_query, base)?
         k = t.rotary(k, start, base)?
     }
     if cache.next_held(mut t) is .Some(past) { k = t.cat([past, k], 2)? }
@@ -81,6 +84,9 @@ priv fn attend_cached(a: Attention, mut t: torch.Tape, x: torch.Var, mut cache: 
     cache.keep(v)
     attend(a, mut t, q, k, v, AttentionMask { causal: true })?
 }
+
+/// The last position of `[batch, time, width]`, as `[batch, 1, width]`.
+priv fn last_position(mut t: torch.Tape, x: torch.Var) -> torch.Var fails { torch.ShapeError } { if t.shape(x)[1] == 1 { x } else { t.narrow(x, 1, -1, 1)? } }
 
 /// Attention to `memory`, needed only until its keys and values are in `cache`.
 priv fn attend_memory(a: Attention, mut t: torch.Tape, x: torch.Var, memory: Option<torch.Var>, mask: AttentionMask, mut cache: torch.Cache) -> torch.Var fails { torch.ShapeError } {

@@ -453,3 +453,18 @@ stayed within 3%. The GPU takes the same time as before, within its variation be
 
 A first version multiplied small heads one query and key at a time, and made that small model 8 to 14% slower. Heads
 below the small-product cutoff are now multiplied 8 keys at a time.
+
+## Generation from the last position only
+
+`Decoder` now gives `LanguageModel.next_logits` the last position only: in the last block, earlier positions stop at their
+keys and values. Generating 32 tokens with the model of 26,784 parameters, whose context is full from the start, so that
+each token recomputes all 24 positions. 25 runs per build in random order, pinned to CPU 4, in milliseconds:
+
+| Version | Min | Median |
+|---|---:|---:|
+| 30 December 2026, before the three sections above | 3.78 | 3.86 |
+| with `causal_weights` | 3.38 | 3.48 |
+| with the last position only | 2.16 | 2.20 |
+
+With 2 layers, this skips nearly half of the feed-forward work; with more layers it skips less. It also helps the first
+call on a prompt. It changes nothing for a cached call with one new token.

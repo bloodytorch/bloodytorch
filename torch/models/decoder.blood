@@ -66,19 +66,26 @@ pub fn Decoder.decode(d: Decoder, mut t: torch.Tape, x: torch.Var, memory: Memor
 /// `decode` that continues from `cache`. The encoder's output is needed only when `cache` is new.
 pub fn Decoder.decode_cached(d: Decoder, mut t: torch.Tape, x: torch.Var, memory: Option<torch.Var>, keep: [bool], mut cache: torch.Cache) -> torch.Var fails { torch.ShapeError } {
     if !d.uses_memory { fail torch.ShapeError.Invalid { op: "decoder without memory", shape: t.shape(x).to_vec() } }
-    run_decoder(d, mut t, x, memory, keep, mut cache)?
+    run_decoder(d, mut t, x, memory, keep, mut cache, false)?
 }
 
 impl torch.nn.SequenceModel for Decoder {
-    fn run(m: Self, mut t: torch.Tape, x: torch.Var, mut cache: torch.Cache) -> torch.Var fails { torch.ShapeError } { run_decoder(m, mut t, x, .None, [], mut cache)? }
+    fn run(m: Self, mut t: torch.Tape, x: torch.Var, mut cache: torch.Cache) -> torch.Var fails { torch.ShapeError } { run_decoder(m, mut t, x, .None, [], mut cache, false)? }
+
+    fn run_last(m: Self, mut t: torch.Tape, x: torch.Var, mut cache: torch.Cache) -> torch.Var fails { torch.ShapeError } { run_decoder(m, mut t, x, .None, [], mut cache, true)? }
 }
 
-priv fn run_decoder(d: Decoder, mut t: torch.Tape, x: torch.Var, memory: Option<torch.Var>, keep: [bool], mut cache: torch.Cache) -> torch.Var fails { torch.ShapeError } {
+/// With `last_only`, the result has only the last position. Earlier ones stop at the last block, which
+/// needs just their keys and values.
+priv fn run_decoder(d: Decoder, mut t: torch.Tape, x: torch.Var, memory: Option<torch.Var>, keep: [bool], mut cache: torch.Cache, last_only: bool) -> torch.Var fails { torch.ShapeError } {
     let visible = AttentionMask { keep: keep.to_vec() }
     let h = add_positions(d.positions, d.drop, d.context, mut t, "decoder", x, cache.len())?
-    for b in d.blocks {
+    for i in 0..d.blocks.len() {
+        let b = d.blocks[i]
+        let ends = last_only && i + 1 == d.blocks.len()
         let a = part_input(b.attn_norm, d.order, mut t, h)?
-        let attended = attend_cached(b.attn, mut t, a, mut cache)?
+        let attended = attend_cached(b.attn, mut t, a, mut cache, ends)?
+        if ends { h = last_position(mut t, h)? }
         let kept = d.drop.forward(mut t, attended)?
         h = part_output(b.attn_norm, d.order, mut t, h, kept)?
         if b.cross is .Some(c) {

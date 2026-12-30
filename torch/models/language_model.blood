@@ -51,8 +51,7 @@ pub fn LanguageModel.next_logits<M: torch.nn.SequenceModel>(m: LanguageModel<M>,
     cache.begin()
     let x = embed_batch(m.embed, mut t, "next_logits", ids, 1)?
     let width = t.shape(x)[2]
-    let h = torch.nn.SequenceModel.run(m.body, mut t, x, mut cache)?
-    let last = t.narrow(h, 1, -1, 1)?
+    let last = torch.nn.SequenceModel.run_last(m.body, mut t, x, mut cache)?
     let row = t.reshape(last, [1, width.to_i64()])?
     apply_head(m, mut t, row)?
 }
