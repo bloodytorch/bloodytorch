@@ -59,10 +59,17 @@ priv fn relu(mut t: torch.Tape, x: torch.Var) -> torch.Var needs { std.sys.Fs, s
 }
 
 priv fn softmax(mut t: torch.Tape, x: torch.Var) -> torch.Var needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
-    // >>> site:index.html#6 site:index.html#7
+    // >>> site:index.html#6
     let y = t.softmax(x)?
     // <<<
     y
+}
+
+priv fn loss(mut t: torch.Tape, x: torch.Var) -> torch.Var needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> site:index.html#7
+    let loss = t.cross_entropy(x, [0])?
+    // <<<
+    loss
 }
 
 priv fn train(mut params: torch.Params, seed: u64, layer: torch.nn.Linear, x: torch.Var, targets: [u64], mut opt: torch.optim.Adam) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
