@@ -69,9 +69,8 @@ pub fn LanguageModel.loss<M: torch.nn.SequenceModel>(m: LanguageModel<M>, mut t:
 pub fn LanguageModel.train_step<M: torch.nn.SequenceModel>(m: LanguageModel<M>, mut p: torch.Params, mut opt: torch.optim.Adam, ids: [u64], targets: [u64], batch: u64, max_norm: Option<f32>) -> f32 fails { torch.ShapeError } {
     let t = p.training_tape(opt.steps())
     let loss = m.loss(mut t, ids, targets, batch)?
-    t.backward(loss)?
     let value = t.value(loss).data[0]
-    let grads = torch.Tape.into_param_grads(move t)
+    let grads = torch.Tape.backward_params(move t, loss)?
     torch.optim.clip_if_asked(mut grads, max_norm)
     opt.step(mut p, grads)
     value

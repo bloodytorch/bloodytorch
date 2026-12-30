@@ -7,7 +7,8 @@ aren't counted. GFLOPS is `2 m n k batch / time`.
 
 ## Training steps, 30 December 2026
 
-The current figures. The sections after "Machine and builds" are older, and each describes the
+These are from before [a backward pass that frees its buffers](#a-backward-pass-that-frees-its-buffers),
+which made a step 11 to 41% faster. The sections after "Machine and builds" are older, and each describes the
 version it names.
 
 - bloodytorch 0.1.0, the version of 30 December 2026, built with Blood 0.0.25 and `--release`. Only
@@ -394,3 +395,38 @@ From `bench/compare.py --rounds 5 --cpu 4`, which alternates the two builds, in 
 
 Of that, the second round alone (the table in the section above)
 saved 26% at w64, 14% at w256 and 13% at w512 at the minimum, and 20%, 21% and 4% at the median.
+
+## A backward pass that frees its buffers
+
+The version of 30 December 2026 above, against the same with these changes:
+
+- `Tape.backward_params`, which the training steps now use, frees each value and gradient after its last use.
+- A gradient starts empty rather than as zeros. The first thing added to it is moved or copied there if it is
+  as large.
+- `rotary` computes its sines and cosines once per tape, and turns 8 pairs at a time.
+
+From `bench/compare.py --cpu 4`, which alternates both builds and PyTorch 2.6 on one thread, in milliseconds:
+
+| Case | Rounds | Before min | After min | PyTorch min | Before median | After median | PyTorch median |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| train w64-l2 | 5 | 18.4 | 16.3 | 17.5 | 21.7 | 19.4 | 24.6 |
+| train w256-l4 | 4 | 323 | 190 | 192 | 427 | 266 | 234 |
+| train w512-l6 | 3 | 1,581 | 992 | 998 | 1,809 | 1,238 | 1,178 |
+
+Between rounds the minimums varied by 10 to 16% before, 11 to 30% after, and 3 to 65% in PyTorch, so "level with
+PyTorch at the minimum" is as much as this shows. Other runs of the two builds at w256 and w512 saved 28 to 37%.
+
+Most of that comes from memory. Linux hands out a large buffer page by page on first use, and takes it back when
+it is freed. Buffers that are freed early are used again instead. Totals for 12 steps and building the model:
+
+| Case | Page faults before | After | System time before | After | Peak memory before | After |
+|---|---:|---:|---:|---:|---:|---:|
+| train w64-l2 | 14,160 | 7,090 | 0.02 s | 0.00 s | 42 MB | 24 MB |
+| train w256-l4 | 1,023,967 | 79,587 | 1.45 s | 0.10 s | 272 MB | 154 MB |
+| train w512-l6 | 3,120,637 | 148,313 | 4.93 s | 0.22 s | 930 MB | 559 MB |
+
+A model of 26,784 parameters (width 32, 2 layers, rotary positions, 24 tokens) gained less: 5% in training, 3% in
+computing the loss and 9 to 10% in generation. An identical copy of the old build stayed within 1% of it.
+
+`char_lm` with a Transformer, with rotary positions, dropout and experts, and with an LSTM and an RNN, saved the same
+bytes after 100 steps as before.

@@ -50,30 +50,60 @@ priv fn in_top_k(x: [f32], i: u64, k: u64) -> bool {
     ahead < k
 }
 
+/// The sines and cosines that `rotary` needs: entry `p * half + i` is for position `start + p`, pair `i`.
+priv struct Turns { time: u64, half: u64, start: u64, base: f32, sin: Vec<f32>, cos: Vec<f32> }
+
+/// The index in `known` of the angles for these positions, which are added if they are new. The
+/// queries and keys of every layer share them, forward and backward.
+priv fn turns_for(mut known: Vec<Turns>, time: u64, half: u64, start: u64, base: f32) -> u64 {
+    for i in 0..known.len() {
+        if known[i].time == time && known[i].half == half && known[i].start == start && known[i].base == base { return i }
+    }
+    let (sin, cos) = (Vec.with_capacity<f32>(time * half), Vec.with_capacity<f32>(time * half))
+    for p in 0..time {
+        for i in 0..half {
+            let angle = (start + p).to_f64() * std.f64.pow(base.to_f64(), -2.0 * i.to_f64() / (2 * half).to_f64())
+            let (s, c) = std.f64.sin_cos(angle)
+            sin.push(s.to_f32())
+            cos.push(c.to_f32())
+        }
+    }
+    known.push(Turns { time, half, start, base, sin, cos })
+    known.len() - 1
+}
+
 /// Rotates `[.., time, width]`, by the opposite angles if `inverse`. The inverse is also the
 /// transpose, which is what the gradient needs.
-priv fn rotate(src: [f32], shape: [u64], start: u64, base: f32, inverse: bool) -> Vec<f32> {
+priv fn rotate(src: [f32], shape: [u64], start: u64, base: f32, inverse: bool, mut known: Vec<Turns>) -> Vec<f32> {
     let width = shape[shape.len() - 1]
     let time = shape[shape.len() - 2]
     let half = width / 2
-    let turns: Vec<(f32, f32)> = []
-    for p in 0..time {
-        for i in 0..half {
-            let angle = (start + p).to_f64() * std.f64.pow(base.to_f64(), -2.0 * i.to_f64() / width.to_f64())
-            let (s, c) = std.f64.sin_cos(angle)
-            turns.push((if inverse { -s.to_f32() } else { s.to_f32() }, c.to_f32()))
-        }
-    }
+    let turns = turns_for(mut known, time, half, start, base)
+    let (sin, cos) = (known[turns].sin.view_of(), known[turns].cos.view_of())
+    let sign = if inverse { -1.0f32 } else { 1.0f32 }
+    let signs = splat8(sign)
     let out = Vec.filled<f32>(src.len(), 0.0f32)
-    for r in 0..src.len() / width {
-        let at = r * width
-        for i in 0..half {
-            let (s, c) = turns[r % time * half + i]
-            let x = src[at + i]
-            let y = src[at + half + i]
+    // `at` is the row's start in `src`, and `p` in the tables, which every matrix reads from the top.
+    let (at, p): (u64, u64) = (0, 0)
+    while at + width <= src.len() {
+        let i: u64 = 0
+        while i + LANES <= half {
+            let (s, c) = (std.simd.f32x8.load_slice(sin, p + i) * signs, std.simd.f32x8.load_slice(cos, p + i))
+            let (x, y) = (std.simd.f32x8.load_slice(src, at + i), std.simd.f32x8.load_slice(src, at + half + i))
+            std.simd.f32x8.store_slice(x * c - y * s, mut out, at + i)
+            std.simd.f32x8.store_slice(y * c + x * s, mut out, at + half + i)
+            i += LANES
+        }
+        while i < half {
+            let (s, c) = (sin[p + i] * sign, cos[p + i])
+            let (x, y) = (src[at + i], src[at + half + i])
             out[at + i] = x * c - y * s
             out[at + half + i] = y * c + x * s
+            i += 1
         }
+        at += width
+        p += half
+        if p == time * half { p = 0 }
     }
     out
 }
@@ -130,7 +160,7 @@ priv fn add_product_suffix(g: [f32], x: [f32], mut acc: [f32]) {
 }
 
 /// The value of `op`, whose output has `shape`.
-priv fn compute(op: Op, shape: [u64], params: Option<view Params>, values: [Tensor]) -> Vec<f32> {
+priv fn compute(op: Op, shape: [u64], params: Option<view Params>, values: [Tensor], mut turns: Vec<Turns>) -> Vec<f32> {
     match op {
         .Leaf => []
         .Held(_) => []
@@ -263,7 +293,7 @@ priv fn compute(op: Op, shape: [u64], params: Option<view Params>, values: [Tens
             }
             out
         }
-        .Rotary { a, start, base } => rotate(node(params, values, a).data, shape, start, base, false)
+        .Rotary { a, start, base } => rotate(node(params, values, a).data, shape, start, base, false, mut turns)
         .RepeatHeads { a, times } => {
             let src = node(params, values, a).data.view_of()
             let each = shape[2] * shape[3]
@@ -324,19 +354,65 @@ priv fn compute(op: Op, shape: [u64], params: Option<view Params>, values: [Tens
     }
 }
 
-/// Adds to the gradients of node `id`'s inputs, given `g`, the gradient of its output.
-priv fn backward_node(op: Op, id: u64, g: [f32], params: Option<view Params>, values: [Tensor], mut grads: [Vec<f32>]) {
+/// Makes `g` hold `n` zeros if nothing has been added to it yet.
+priv fn fill_if_empty(mut g: Vec<f32>, n: u64) {
+    if g.is_empty() { g = Vec.filled<f32>(n, 0.0f32) }
+}
+
+/// Adds `x` to the gradient `acc`, which may still be empty.
+priv fn add_grad(mut acc: Vec<f32>, x: [f32]) {
+    if acc.is_empty() { acc = x.to_vec() } else { axpy(1.0f32, x, mut acc) }
+}
+
+/// `add_grad` that keeps the buffer of `x` if it can.
+priv fn move_grad(mut acc: Vec<f32>, move x: Vec<f32>) {
+    if acc.is_empty() { acc = move x } else { axpy(1.0f32, x, mut acc) }
+}
+
+/// Whether `backward_node` adds to the first input's gradient as a whole, so that it may be empty.
+priv fn adds_whole(op: Op) -> bool {
+    match op {
+        .Add { .. } => true
+        .Sub { .. } => true
+        .Transpose { .. } => true
+        .Reshape(_) => true
+        .Rotary { .. } => true
+        _ => false
+    }
+}
+
+/// `backward_node` for a gradient that nothing needs afterwards, so an input can take it over.
+priv fn backward_last_use(op: Op, id: u64, move g: Vec<f32>, params: Option<view Params>, values: [Tensor], mut grads: [Vec<f32>], mut turns: Vec<Turns>) {
+    match op {
+        .Reshape(a) => move_grad(mut grads[a], move g)
+        .Add { a, b } => {
+            fill_if_empty(mut grads[b], node(params, values, b).data.len())
+            add_suffix(1.0f32, g, mut grads[b])
+            move_grad(mut grads[a], move g)
+        }
+        _ => backward_node(op, id, g, params, values, mut grads, mut turns)
+    }
+}
+
+/// Adds to the gradients of node `id`'s inputs, given `g`, the gradient of its output. A gradient that
+/// is still empty counts as zeros.
+priv fn backward_node(op: Op, id: u64, g: [f32], params: Option<view Params>, values: [Tensor], mut grads: [Vec<f32>], mut turns: Vec<Turns>) {
+    if !adds_whole(op) {
+        for (input, _how) in op.inputs() { fill_if_empty(mut grads[input], node(params, values, input).data.len()) }
+    }
     match op {
         .Leaf => {}
         .Held(_) => {}
         // `a` first, then `b`: for `x + x` each value gets its two gradients in the order it did
         // when they were added one value at a time.
         .Add { a, b } => {
-            axpy(1.0f32, g, mut grads[a])
+            add_grad(mut grads[a], g)
+            fill_if_empty(mut grads[b], node(params, values, b).data.len())
             add_suffix(1.0f32, g, mut grads[b])
         }
         .Sub { a, b } => {
-            axpy(1.0f32, g, mut grads[a])
+            add_grad(mut grads[a], g)
+            fill_if_empty(mut grads[b], node(params, values, b).data.len())
             add_suffix(-1.0f32, g, mut grads[b])
         }
         .Mul { a, b } => {
@@ -367,9 +443,9 @@ priv fn backward_node(op: Op, id: u64, g: [f32], params: Option<view Params>, va
         }
         .Transpose { a, d0, d1 } => {
             let back = swap_dims(node(params, values, id).shape, g, d0, d1)
-            axpy(1.0f32, back, mut grads[a])
+            move_grad(mut grads[a], move back)
         }
-        .Reshape(a) => axpy(1.0f32, g, mut grads[a])
+        .Reshape(a) => add_grad(mut grads[a], g)
         .Slice { a, dim, start } => {
             let shape = node(params, values, a).shape.view_of()
             let inner = numel(shape[dim + 1..shape.len()])
@@ -501,8 +577,8 @@ priv fn backward_node(op: Op, id: u64, g: [f32], params: Option<view Params>, va
             }
         }
         .Rotary { a, start, base } => {
-            let back = rotate(g, node(params, values, id).shape, start, base, true)
-            axpy(1.0f32, back, mut grads[a])
+            let back = rotate(g, node(params, values, id).shape, start, base, true, mut turns)
+            move_grad(mut grads[a], move back)
         }
         .RepeatHeads { a, times } => {
             let shape = node(params, values, id).shape.view_of()

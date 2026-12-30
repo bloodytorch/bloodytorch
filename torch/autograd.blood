@@ -65,12 +65,14 @@ pub struct Tape {
     priv noise: std.rand.Rng
     priv penalties: Vec<Var>
     priv gates: Vec<Gate>
+    /// The angles that `rotary` has used so far.
+    priv turns: Vec<Turns>
 }
 
-pub fn Tape.new() -> Tape { Tape { params: .None, base: 0, values: [], ops: [], grads: [], lazy: false, training: false, noise: std.rand.seeded(0), penalties: [], gates: [] } }
+pub fn Tape.new() -> Tape { Tape { params: .None, base: 0, values: [], ops: [], grads: [], lazy: false, training: false, noise: std.rand.seeded(0), penalties: [], gates: [], turns: [] } }
 
 /// A tape whose first nodes are the parameters of `p`, for computing outputs.
-pub fn Params.tape(p: Params) -> Tape { Tape { params: .Some(p), base: p.values.len(), values: [], ops: [], grads: [], lazy: false, training: false, noise: std.rand.seeded(0), penalties: [], gates: [] } }
+pub fn Params.tape(p: Params) -> Tape { Tape { params: .Some(p), base: p.values.len(), values: [], ops: [], grads: [], lazy: false, training: false, noise: std.rand.seeded(0), penalties: [], gates: [], turns: [] } }
 
 /// Like `Params.tape`, with dropout on; the same `seed` drops the same values.
 pub fn Params.training_tape(p: Params, seed: u64) -> Tape {
@@ -182,7 +184,9 @@ priv fn Tape.append(mut t: Tape, move value: Tensor, move op: Op) -> Var {
 /// Records `op` with an output of `shape`, computing it unless the tape is lazy.
 priv fn Tape.record(mut t: Tape, move shape: Vec<u64>, move op: Op) -> Var {
     let readable = decode_inputs(mut t, move op)
-    let data = if t.lazy { [] } else { compute(readable, shape, t.params, t.values) }
+    let turns = std.mem.take(mut t.turns)
+    let data = if t.lazy { [] } else { compute(readable, shape, t.params, t.values, mut turns) }
+    t.turns = move turns
     t.append(Tensor { shape, data }, move readable)
 }
 
@@ -536,22 +540,47 @@ pub fn Tape.scatter(mut t: Tape, a: Var, ids: [u64], rows: u64) -> Var fails { S
 
 /// Computes the gradient of the one-element `loss` for every node it depends on, replacing any
 /// earlier gradients. Not for lazy tapes, nor for parameters stored as anything but `F32`.
-pub fn Tape.backward(mut t: Tape, loss: Var) fails { ShapeError } {
+pub fn Tape.backward(mut t: Tape, loss: Var) fails { ShapeError } { t.propagate(loss, true)? }
+
+/// The gradient of the one-element `loss` for every parameter, like `backward` and then
+/// `into_param_grads`, but faster and in less memory: it frees each value and gradient after its last
+/// use. Read what you need from the tape first, such as the loss.
+pub fn Tape.backward_params(move t: Tape, loss: Var) -> Vec<Vec<f32>> fails { ShapeError } {
+    t.propagate(loss, false)?
+    Tape.into_param_grads(move t)
+}
+
+/// `backward`. Unless `keep`, only the parameters' gradients are left, and no value up to `loss`.
+priv fn Tape.propagate(mut t: Tape, loss: Var, keep: bool) fails { ShapeError } {
     if t.lazy || t.value(loss).data.len() != 1 { fail t.invalid("backward", loss) }
     if t.params is .Some(p) {
         if p.first_stored() is .Some(i) { fail ShapeError.Stored { op: "backward through ${p.name(i)}", dtype: p.value(i).dtype } }
     }
     let reached = t.reached(loss, [true for _g in t.gates])
-    let grads: Vec<Vec<f32>> = []
-    for id in 0..reached.len() { grads.push(if reached[id] { Vec.filled<f32>(node(t.params, t.values, id).data.len(), 0.0f32) } else { [] }) }
-    grads[loss.id][0] = 1.0f32
+    let turns = std.mem.take(mut t.turns)
+    // Empty until something is added to it, which often can be moved there as a whole.
+    let grads: Vec<Vec<f32>> = [[] for _id in 0..reached.len()]
+    grads[loss.id] = [1.0f32]
     for back in t.base..loss.id + 1 {
         let id = loss.id - (back - t.base)
-        if !reached[id] { continue }
-        // Inputs always have smaller ids, so lending this gradient out can't hide one of theirs.
-        let g = std.mem.take(mut grads[id])
-        backward_node(t.ops[id - t.base], id, g, t.params, t.values, mut grads)
-        grads[id] = move g
+        if reached[id] {
+            // Inputs always have smaller ids, so lending this gradient out can't hide one of theirs.
+            let g = std.mem.take(mut grads[id])
+            fill_if_empty(mut g, node(t.params, t.values, id).data.len())
+            if keep {
+                backward_node(t.ops[id - t.base], id, g, t.params, t.values, mut grads, mut turns)
+                grads[id] = move g
+            } else {
+                backward_last_use(t.ops[id - t.base], id, move g, t.params, t.values, mut grads, mut turns)
+            }
+        }
+        // Only later nodes and this one read this value.
+        if !keep { t.values[id - t.base].data = [] }
     }
+    // Reached, but nothing was added: an embedding of padding only.
+    for id in 0..t.base {
+        if reached[id] { fill_if_empty(mut grads[id], node(t.params, t.values, id).data.len()) }
+    }
+    t.turns = move turns
     t.grads = move grads
 }

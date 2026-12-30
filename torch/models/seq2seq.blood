@@ -52,9 +52,8 @@ pub fn Seq2Seq.loss(m: Seq2Seq, mut t: torch.Tape, b: torch.PairBatch) -> torch.
 pub fn Seq2Seq.train_step(m: Seq2Seq, mut p: torch.Params, mut opt: torch.optim.Adam, b: torch.PairBatch, max_norm: Option<f32>) -> f32 fails { torch.ShapeError } {
     let t = p.training_tape(opt.steps())
     let loss = m.loss(mut t, b)?
-    t.backward(loss)?
     let value = t.value(loss).data[0]
-    let grads = torch.Tape.into_param_grads(move t)
+    let grads = torch.Tape.backward_params(move t, loss)?
     torch.optim.clip_if_asked(mut grads, max_norm)
     opt.step(mut p, grads)
     value

@@ -31,6 +31,8 @@ assert t.grad(w).to_vec() == [3.0f32, 4.0f32]
 
 A tape borrows its parameters, so they can't change while it exists. To update them, give up the
 tape with `torch.Tape.into_param_grads(move t)` and pass the result to an optimizer.
+`torch.Tape.backward_params(move t, loss)` does both at once, faster and in less memory, because it
+frees each value and gradient after its last use. Read the loss from the tape first.
 
 ## Three kinds of tape
 

@@ -4,6 +4,11 @@ namespace torch
 priv fn weighted(mut t: Tape, inputs: [Tensor], f: (mut Tape, move Vec<Var>) -> Result<Var, ShapeError> from {}) -> Var fails { ShapeError } {
     let vars: Vec<Var> = []
     for x in inputs { vars.push(t.leaf(x.clone())) }
+    weighted_of(mut t, move vars, f)?
+}
+
+/// `weighted` for inputs that are already on the tape.
+priv fn weighted_of(mut t: Tape, move vars: Vec<Var>, f: (mut Tape, move Vec<Var>) -> Result<Var, ShapeError> from {}) -> Var fails { ShapeError } {
     let out = f(mut t, move vars)?
     let rng = std.rand.seeded(99)
     let w = t.leaf(Tensor.randn(t.value(out).shape.clone(), 1.0f32, mut rng))
@@ -11,8 +16,22 @@ priv fn weighted(mut t: Tape, inputs: [Tensor], f: (mut Tape, move Vec<Var>) -> 
     t.sum(scaled)
 }
 
-/// Whether `backward` agrees with central differences for every element of every input.
+/// Whether `backward_params` gives exactly the gradients of `backward` with `inputs` as parameters.
+priv fn params_agree(inputs: [Tensor], f: (mut Tape, move Vec<Var>) -> Result<Var, ShapeError> from {}) -> bool fails { ShapeError } {
+    let p = Params.new()
+    let vars = [p.add("x$k", inputs[k].clone()) for k in 0..inputs.len()]
+    let kept = p.tape()
+    let kept_loss = weighted_of(mut kept, vars.clone(), f)?
+    kept.backward(kept_loss)?
+    let t = p.tape()
+    let loss = weighted_of(mut t, vars.clone(), f)?
+    Tape.backward_params(move t, loss)? == Tape.into_param_grads(move kept)
+}
+
+/// Whether `backward` agrees with central differences for every element of every input, and
+/// `backward_params` with `backward`.
 priv fn grads_ok(inputs: [Tensor], f: (mut Tape, move Vec<Var>) -> Result<Var, ShapeError> from {}) -> bool fails { ShapeError } {
+    if !params_agree(inputs, f)? { return false }
     let t = Tape.new()
     let loss = weighted(mut t, inputs, f)?
     t.backward(loss)?
@@ -257,6 +276,89 @@ test "only what the loss depends on has a gradient" {
     assert t.grad(unused).is_empty() && t.grad(aside).is_empty() && t.grad(elsewhere).is_empty()
     let grads = Tape.into_param_grads(move t)
     assert [g.len() for g in grads] == [2, 0, 0, 2]
+}
+
+test "gradients of inputs that several operations share" {
+    let x = rand_inputs([[2, 3]])
+    let xy = rand_inputs([[2, 3], [2, 3]])
+    assert grads_ok(x) { mut t, move v => try t.add(v[0], v[0]) }?
+    assert grads_ok(x) { mut t, move v => try t.sub(v[0], v[0]) }?
+    // `both` passes its gradient on as a whole, twice, to inputs that already have one or get another.
+    assert grads_ok(xy) { mut t, move v =>
+        try {
+            let both = t.add(v[0], v[1])?
+            let back = t.reshape(t.reshape(both, [3, 2])?, [2, 3])?
+            let turned = t.transpose(t.transpose(both, 0, 1)?, 0, 1)?
+            t.add(t.add(back, turned)?, t.mul(v[0], both)?)?
+        }
+    }?
+}
+
+test "a parameter that is reached but gets nothing has a gradient of zeros" {
+    let p = Params.new()
+    let table = p.add("table", Tensor.full([3, 2], 3.0f32))
+    for scaled in [false, true] {
+        let kept = p.tape()
+        let t = p.tape()
+        let kept_loss = padding_only(mut kept, table, scaled)?
+        let loss = padding_only(mut t, table, scaled)?
+        kept.backward(kept_loss)?
+        assert kept.grad(table).to_vec() == Vec.filled<f32>(6, 0.0f32)
+        assert Tape.backward_params(move t, loss)? == [Vec.filled<f32>(6, 0.0f32)]
+    }
+}
+
+/// A loss that looks up nothing but the padding of `table`, or of twice `table` if `scaled`.
+priv fn padding_only(mut t: Tape, table: Var, scaled: bool) -> Var fails { ShapeError } {
+    let from = if scaled { t.scale(table, 2.0f32) } else { table }
+    t.sum(t.embedding(from, [1, 1], .Some(1))?)
+}
+
+test "backward_params leaves the gradient empty for a parameter that the loss doesn't depend on" {
+    let p = Params.new()
+    let used = p.add("used", Tensor.full([2], 3.0f32))
+    p.add("unused", Tensor.full([2], 3.0f32))
+    let t = p.tape()
+    let loss = t.sum(used)
+    assert Tape.backward_params(move t, loss)? == [[1.0f32, 1.0f32], []]
+}
+
+test "backward_params ignores nodes recorded after the loss" {
+    let p = Params.new()
+    let x = p.add("x", Tensor.full([2], 3.0f32))
+    let t = p.tape()
+    let loss = t.sum(x)
+    t.scale(loss, 2.0f32)
+    assert Tape.backward_params(move t, loss)? == [[1.0f32, 1.0f32]]
+}
+
+test "backward_params takes a parameter as the loss" {
+    let p = Params.new()
+    let x = p.add("x", Tensor.full([1], 3.0f32))
+    let t = p.tape()
+    assert Tape.backward_params(move t, x)? == [[1.0f32]]
+}
+
+test "backward_params refuses a loss with more than one element" {
+    let p = Params.new()
+    let x = p.add("x", Tensor.full([2], 3.0f32))
+    let t = p.tape()
+    let result = try Tape.backward_params(move t, x)
+    assert result is .Err(_)
+}
+
+test "rotary positions of different lengths, starts and bases don't mix on one tape" {
+    let rng = std.rand.seeded(3)
+    let (x, y) = (Tensor.randn([2, 3, 20], 1.0f32, mut rng), Tensor.randn([5, 20], 1.0f32, mut rng))
+    let shared = Tape.new()
+    let (sx, sy) = (shared.leaf(x.clone()), shared.leaf(y.clone()))
+    for (first, start, base) in [(true, 0u64, 100.0f32), (true, 4, 100.0f32), (false, 0, 100.0f32), (true, 0, 50.0f32), (true, 0, 100.0f32)] {
+        let alone = Tape.new()
+        let input = alone.leaf(if first { x.clone() } else { y.clone() })
+        let want = alone.rotary(input, start, base)?
+        let got = shared.rotary(if first { sx } else { sy }, start, base)?
+        assert shared.value(got).data == alone.value(want).data
+    }
 }
 
 test "nodes that a gate turns off don't pass gradients on" {
