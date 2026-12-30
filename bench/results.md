@@ -59,6 +59,44 @@ python3 $REPO/bench/compare.py --rounds 5 --cpu 4 -- \
     "pytorch=python $REPO/bench/pytorch_bench.py --threads 1" -- train
 ```
 
+## A very small model, and Hemera, 30 December 2026
+
+[Hemera](https://github.com/aahmed-se/hemera) is another tensor library in Blood. Its `docs/CHECKS.md` has it
+2.4 times faster than PyTorch in training, 8.4 in generation and 1.2 in validation, on a model of 26,784
+parameters and an Apple M1 Pro. Those figures are for release 0.9.0 with Apple's Accelerate library doing the
+matrix products and exponentials. The same table has its pure Blood backend at 1.5, 1.9 and 0.56 times
+PyTorch's speed. The Accelerate figures need a Mac, so they weren't repeated here.
+
+Hemera 0.60.0's own benchmark, `benchmarks/compare.py`, on the laptop described below: pure Blood backend, built
+with Blood 0.0.22 for `x86-64-v3` (its default is generic x86-64), and PyTorch 2.16.0, one thread, pinned to
+CPU 4. bloodytorch ran in turn with it for 3 rounds, on a model of the same size with batches of the same shape.
+The fastest run, in milliseconds:
+
+| Job | bloodytorch | Hemera, pure Blood | PyTorch 2.16 |
+|---|---:|---:|---:|
+| 20 updates | 28.2 | 67.4 | 128.9 |
+| Loss of 7,032 tokens | 28.5 | 65.7 | 32.9 |
+| 32 greedy tokens | 3.9 | 5.2 | 16.9 |
+
+Not quite the same work: bloodytorch had made-up tokens, Adam instead of AdamW, and dropout on the embeddings and
+attention weights too. In Hemera's benchmark a 512 x 512 product took its pure Blood backend 23 to 24 ms, and
+PyTorch 3.4 to 4.0.
+
+The `mini` part of `torch/examples/bench.blood` and `bench/pytorch_bench.py` now times these jobs, and `ops` has
+causal self-attention with its four linear maps. From `bench/compare.py --rounds 5 --cpu 4`, with PyTorch 2.6.0:
+
+| Case | bloodytorch min | PyTorch min | bloodytorch varied | PyTorch varied |
+|---|---:|---:|---:|---:|
+| mini-train, 20 updates (ms) | 29.5 | 341.7 | 27% | 43% |
+| mini-validate, 7,032 tokens (ms) | 31.0 | 46.7 | 83% | 119% |
+| mini-generate, 32 tokens (ms) | 4.0 | 16.2 | 67% | 33% |
+| attention, 24 steps (us) | 870 | 948 | 15% | 20% |
+| attention, 64 steps (us) | 2,636 | 2,633 | 137% | 14% |
+| attention, 256 steps (us) | 32,320 | 27,251 | 92% | 75% |
+
+The rounds varied a lot, so only large differences mean anything. At this size PyTorch spends most of
+its time on calls, not arithmetic: larger models, in the section above, are the fairer comparison.
+
 ## Machine and builds
 
 - 13th Gen Intel Core i5-13420H: 4 performance and 4 efficiency cores, 12 threads. AVX2, FMA

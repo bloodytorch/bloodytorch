@@ -1,12 +1,11 @@
-/// Times the CPU: matrix products of square and model sizes, elementwise operations and softmax,
-/// and whole training steps. Each case
-/// runs `WARMUP` times uncounted, then at least `RUNS` times and as many more as fit in
+/// Times the CPU: matrix products of square and model sizes, elementwise operations, softmax and
+/// attention, whole training steps, and a very small language model. Each case runs `WARMUP` times uncounted, then at least `RUNS` times and as many more as fit in
 /// `BUDGET_NS`, and prints the fastest run, the median, and the spread from the 10th to the 90th
 /// percentile as a share of the median. `bench/pytorch_bench.py` measures the same cases in
 /// PyTorch, and `bench/compare.py` alternates two builds.
 ///
 ///     blood run --release torch.examples.bench.main                    # everything
-///     blood run --release torch.examples.bench.main -- matmul          # or shapes, ops, or train
+///     blood run --release torch.examples.bench.main -- matmul          # or shapes, ops, train, mini
 ///     blood run --release torch.examples.bench.main -- train w256      # only cases naming w256
 namespace torch.examples.bench
 
@@ -17,6 +16,11 @@ priv const MAX_RUNS: u64 = 500
 priv const VOCAB: u64 = 1000
 priv const BATCH: u64 = 8
 priv const CONTEXT: u64 = 64
+priv const MINI_VOCAB: u64 = 256
+priv const MINI_CONTEXT: u64 = 24
+/// 7,032 tokens.
+priv const MINI_WINDOWS: u64 = 293
+priv const MINI_RUNS: u64 = 10
 
 /// The fastest run, the median, and the 10th and 90th percentiles, in nanoseconds.
 priv struct Stats { min: u64, median: u64, p10: u64, p90: u64, runs: u64 }
@@ -116,6 +120,127 @@ priv fn time_training(width: u64, layers: u64) needs { std.sys.Stdio } fails { s
     report("train w$width-l$layers", stats(move times), ", ${p.count()} parameters, loss after ${WARMUP + RUNS} steps $loss")?
 }
 
+/// Times causal self-attention with its four linear maps, on 8 sequences of `time` steps of width 64
+/// in 2 heads, forward and then backward through the sum of its output.
+priv fn time_attention(time: u64) needs { std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError } {
+    let rng = std.rand.seeded(5)
+    let p = torch.Params.new()
+    let a = torch.models.Attention.new(mut p, "attn", torch.models.TransformerConfig { width: 64, heads: 2, layers: 1, context: time }, mut rng)
+    let times: Vec<u64> = []
+    let spent: u64 = 0
+    let i: u64 = 0
+    while i < WARMUP + RUNS || (spent < BUDGET_NS && times.len() < MAX_RUNS) {
+        let t = p.tape()
+        let x = t.leaf(torch.Tensor.randn([BATCH, time, 64], 1.0f32, mut rng))
+        let started = std.perf.now_ns()
+        let out = a.forward(mut t, x, x, torch.models.AttentionMask { causal: true })?
+        t.backward(t.sum(out))?
+        let took = std.perf.now_ns() - started
+        t.grad(x)[0].black_box()
+        if i >= WARMUP {
+            times.push(took)
+            spent += took
+        }
+        i += 1
+    }
+    report("op attention-$time ${BATCH}x${time}x64", stats(move times), "")?
+}
+
+/// Token `i` of the text that the `mini` cases use.
+priv fn mini_token(i: u64) -> u64 { i * i * 31 % MINI_VOCAB }
+
+/// The model of 26,784 parameters that Hemera's benchmark trains: Llama's design at width 32.
+priv fn mini_model(mut p: torch.Params) -> torch.models.LanguageModel<torch.models.Decoder> {
+    let rng = std.rand.seeded(7)
+    let config = torch.models.TransformerConfig {
+        width: 32, heads: 4, kv_heads: .Some(2), layers: 2, context: MINI_CONTEXT, inner: .Some(64), activation: .Silu, gated: true, bias: false
+        norm_kind: .Rms, norm_eps: 0.000001f32, positions: .Rotary(10000.0f32), dropout: 0.05f32
+    }
+    let body = torch.models.Decoder.new(mut p, "decoder", config, mut rng)
+    torch.models.LanguageModel.with_head<torch.models.Decoder>(mut p, MINI_VOCAB, 32, move body, .Tied, mut rng)
+}
+
+/// One Adam step on the mean gradient of two batches of 2 sequences each, clipped to norm 1.
+priv fn mini_update(m: torch.models.LanguageModel<torch.models.Decoder>, mut p: torch.Params, mut opt: torch.optim.Adam) -> f32 fails { torch.ShapeError } {
+    let total: Vec<Vec<f32>> = []
+    let loss = 0.0f32
+    for part in 0u64..2 {
+        let first = 2 * opt.steps() + part
+        let ids = [mini_token(first * 97 + i) for i in 0..2 * MINI_CONTEXT]
+        let targets = [mini_token(first * 97 + i + 1) for i in 0..2 * MINI_CONTEXT]
+        let t = p.training_tape(first)
+        let whole = m.loss(mut t, ids, targets, 2)?
+        let half = t.scale(whole, 0.5f32)
+        t.backward(half)?
+        loss += t.value(half).data[0]
+        let grads = torch.Tape.into_param_grads(move t)
+        if part == 0 {
+            total = move grads
+            continue
+        }
+        for k in 0..grads.len() {
+            for i in 0..grads[k].len() { total[k][i] += grads[k][i] }
+        }
+    }
+    torch.optim.clip_if_asked(mut total, .Some(1.0f32))
+    opt.step(mut p, total)
+    loss
+}
+
+/// Times Hemera's three jobs: 20 updates from a new model, the loss of 7,032 tokens in batches of up
+/// to 8 sequences, and 32 greedy tokens after a prompt that already fills the context.
+priv fn time_mini(filter: str) needs { std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError } {
+    if wanted("mini-train", filter) {
+        let times: Vec<u64> = []
+        let loss = 0.0f32
+        for i in 0..WARMUP + MINI_RUNS {
+            let p = torch.Params.new()
+            let m = mini_model(mut p)
+            let opt = torch.optim.Adam.new(p, torch.optim.AdamOptions { lr: 0.008f32 })
+            let started = std.perf.now_ns()
+            for _u in 0u64..20 { loss = mini_update(m, mut p, mut opt)? }
+            if i >= WARMUP { times.push(std.perf.now_ns() - started) }
+        }
+        report("mini-train 20 updates", stats(move times), ", last loss $loss")?
+    }
+    let p = torch.Params.new()
+    let m = mini_model(mut p)
+    if wanted("mini-validate", filter) {
+        let times: Vec<u64> = []
+        let loss = 0.0f32
+        for i in 0..WARMUP + MINI_RUNS {
+            let started = std.perf.now_ns()
+            loss = 0.0f32
+            let done: u64 = 0
+            while done < MINI_WINDOWS {
+                let batch = std.num.min(BATCH, MINI_WINDOWS - done)
+                let from = done * MINI_CONTEXT
+                let ids = [mini_token(from + k) for k in 0..batch * MINI_CONTEXT]
+                let targets = [mini_token(from + k + 1) for k in 0..batch * MINI_CONTEXT]
+                let t = p.tape()
+                let mean = m.loss(mut t, ids, targets, batch)?
+                loss += t.value(mean).data[0] * batch.to_f32() / MINI_WINDOWS.to_f32()
+                done += batch
+            }
+            if i >= WARMUP { times.push(std.perf.now_ns() - started) }
+        }
+        report("mini-validate 7032 tokens", stats(move times), ", loss $loss")?
+    }
+    if wanted("mini-generate", filter) {
+        let times: Vec<u64> = []
+        let last: u64 = 0
+        let rng = std.rand.seeded(1)
+        for i in 0..WARMUP + 4 * MINI_RUNS {
+            let ids = [mini_token(k) for k in 0..MINI_CONTEXT]
+            let started = std.perf.now_ns()
+            m.generate(p, mut ids, 32, MINI_CONTEXT, 0.0f32, mut rng)?
+            if i >= WARMUP { times.push(std.perf.now_ns() - started) }
+            last = ids[ids.len() - 1]
+        }
+        report("mini-generate 32 tokens", stats(move times), ", last token $last")?
+    }
+}
+
 /// Whether the case called `name` is selected by `filter` (empty selects every case).
 priv fn wanted(name: str, filter: str) -> bool { filter.is_empty() || name.contains(filter) }
 
@@ -142,6 +267,9 @@ priv fn run(part: str, filter: str) needs { std.sys.Stdio } fails { std.sys.IoEr
         if wanted("gelu", filter) { time_op("gelu", rows, 1024) { mut t, x, _r => t.activate(x, .Gelu) }? }
         if wanted("softmax", filter) { time_op("softmax", rows, 1024) { mut t, x, _r => t.softmax(x)? }? }
         if wanted("add-row", filter) { time_op("add-row", rows, 1024) { mut t, x, r => t.add(x, r)? }? }
+        for time in [24u64, 64, 256] {
+            if wanted("attention-$time", filter) { time_attention(time)? }
+        }
         let targets = [(i + 1) * (i + 1) * 31 % VOCAB for i in 0..rows]
         if wanted("cross-entropy", filter) { time_op("cross-entropy", rows, VOCAB) { mut t, x, _r => t.cross_entropy(x, targets)? }? }
     }
@@ -150,14 +278,15 @@ priv fn run(part: str, filter: str) needs { std.sys.Stdio } fails { std.sys.IoEr
         if wanted("w256", filter) { time_training(256, 4)? }
         if wanted("w512", filter) { time_training(512, 6)? }
     }
+    if part == "all" || part == "mini" { time_mini(filter)? }
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError } {
     let args = std.os.args()
     let part: str = if args.len() == 0 { "all" } else { args[0].clone() }
     let filter: str = if args.len() < 2 { "" } else { args[1].clone() }
-    if args.len() > 2 || (part != "all" && part != "matmul" && part != "shapes" && part != "ops" && part != "train") {
-        std.sys.Stdio.eprintln("usage: bench [all|matmul|shapes|ops|train] [NAME_PART]")
+    if args.len() > 2 || (part != "all" && part != "matmul" && part != "shapes" && part != "ops" && part != "train" && part != "mini") {
+        std.sys.Stdio.eprintln("usage: bench [all|matmul|shapes|ops|train|mini] [NAME_PART]")
         return 2
     }
     run(part, filter)?
