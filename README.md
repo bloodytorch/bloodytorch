@@ -37,6 +37,20 @@ torch <- torch.data                                 torch.cuda -> torch.models
 torch.text (depends on nothing)
 ```
 
+## Speed
+
+Training steps of small GPT-style models on one laptop (Intel i5-13420H), 5 rounds. The figures are PyTorch 2.6's time
+divided by bloodytorch's, so above 1 bloodytorch is faster:
+
+| Width | 1 thread | 4 threads |
+|---:|---|---|
+| 64 | 1.03, level | 0.86, inconclusive |
+| 256 | 0.98, level | 0.69, PyTorch is faster |
+| 512 | 0.97, level | 0.78, PyTorch is faster |
+
+4 threads need [`torch.threads`](torch/threads/README.md), and small models gain nothing from them. Every round, the
+method and the known limits are in [`bench/results.md`](bench/results.md).
+
 ## Use it in your project
 
 Add packages from the main branch of this repository. `--path` picks the folder, and every package

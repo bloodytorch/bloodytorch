@@ -46,6 +46,28 @@ priv fn pack_a(a: [f32], s: Strided, i0: u64, m: u64, p0: u64, kc: u64, mut out:
     }
 }
 
+/// Writes the 8 x 8 block of `b` at `at`, whose rows are `stride` apart, to `out` as its transpose, with rows
+/// `NR` apart. Written so that the compiler makes shuffles of it.
+@inline(always)
+priv fn flip_block(b: [f32], at: u64, stride: u64, mut out: [f32], to: u64) {
+    let r0 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(b, at + 0 * stride))
+    let r1 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(b, at + 1 * stride))
+    let r2 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(b, at + 2 * stride))
+    let r3 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(b, at + 3 * stride))
+    let r4 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(b, at + 4 * stride))
+    let r5 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(b, at + 5 * stride))
+    let r6 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(b, at + 6 * stride))
+    let r7 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(b, at + 7 * stride))
+    std.simd.f32x8.store_slice(std.simd.f32x8.from_array([r0[0], r1[0], r2[0], r3[0], r4[0], r5[0], r6[0], r7[0]]), mut out, to + 0 * NR)
+    std.simd.f32x8.store_slice(std.simd.f32x8.from_array([r0[1], r1[1], r2[1], r3[1], r4[1], r5[1], r6[1], r7[1]]), mut out, to + 1 * NR)
+    std.simd.f32x8.store_slice(std.simd.f32x8.from_array([r0[2], r1[2], r2[2], r3[2], r4[2], r5[2], r6[2], r7[2]]), mut out, to + 2 * NR)
+    std.simd.f32x8.store_slice(std.simd.f32x8.from_array([r0[3], r1[3], r2[3], r3[3], r4[3], r5[3], r6[3], r7[3]]), mut out, to + 3 * NR)
+    std.simd.f32x8.store_slice(std.simd.f32x8.from_array([r0[4], r1[4], r2[4], r3[4], r4[4], r5[4], r6[4], r7[4]]), mut out, to + 4 * NR)
+    std.simd.f32x8.store_slice(std.simd.f32x8.from_array([r0[5], r1[5], r2[5], r3[5], r4[5], r5[5], r6[5], r7[5]]), mut out, to + 5 * NR)
+    std.simd.f32x8.store_slice(std.simd.f32x8.from_array([r0[6], r1[6], r2[6], r3[6], r4[6], r5[6], r6[6], r7[6]]), mut out, to + 6 * NR)
+    std.simd.f32x8.store_slice(std.simd.f32x8.from_array([r0[7], r1[7], r2[7], r3[7], r4[7], r5[7], r6[7], r7[7]]), mut out, to + 7 * NR)
+}
+
 /// Copies rows `p0..p0 + kc` and columns `j0..j0 + n` of `b` into `out` as panels of `NR`
 /// columns: panel `q` holds, for each `p`, the `NR` values of row `p`. Columns past `n` are zero.
 priv fn pack_b(b: [f32], s: Strided, p0: u64, kc: u64, j0: u64, n: u64, mut out: [f32]) {
@@ -62,9 +84,18 @@ priv fn pack_b(b: [f32], s: Strided, p0: u64, kc: u64, j0: u64, n: u64, mut out:
             }
         } else if s.rows == 1 && j + NR <= n {
             // B transposed: each of the `NR` columns is a run along `p`, so read it in order.
+            let whole = kc / 8 * 8
+            for half in 0u64..2 {
+                let from = p0 + (j0 + j + half * 8) * s.cols
+                let p: u64 = 0
+                while p < whole {
+                    flip_block(b, from + p, s.cols, mut out, base + p * NR + half * 8)
+                    p += 8
+                }
+            }
             for jj in 0..NR {
                 let from = p0 + (j0 + j + jj) * s.cols
-                for p in 0..kc { out[base + p * NR + jj] = b[from + p] }
+                for p in whole..kc { out[base + p * NR + jj] = b[from + p] }
             }
         } else {
             for p in 0..kc {

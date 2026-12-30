@@ -5,6 +5,57 @@ products and the same model. Each figure is a median. Matrix products run at lea
 as many more as fit in one second; training steps run 10 times. Two warm-up runs come first and
 aren't counted. GFLOPS is `2 m n k batch / time`.
 
+## Before, after and PyTorch, 30 December 2026
+
+Everything from [a backward pass that frees its buffers](#a-backward-pass-that-frees-its-buffers) on, together, on
+the laptop described under [Machine and builds](#machine-and-builds) with nothing else running.
+
+- "Before" is the version that the next section measures; "after" is this one. PyTorch is 2.6.0+cu124, without
+  `torch.compile`. Blood 0.0.25, `--release`.
+- Whole training steps, as in the next section. With one thread, all are pinned to CPU 4. With 4 threads, "after"
+  is `torch.threads.train_step`, and it and PyTorch are pinned to CPUs 0, 2, 4 and 6. "Before" can't use
+  threads, so its one-thread time stands in both comparisons.
+- 5 rounds, with the programs in random order in each. A round's figure is the median of its 10 steps, and its ratio
+  is the other program's time divided by "after": above 1, "after" is faster.
+- A verdict of "faster" needs a lead in every round and a median ratio of at least 1.10. "Level" is a median
+  ratio under 1.10 either way. Anything else is "inconclusive".
+
+| Model | Threads | Against | Round 1 | 2 | 3 | 4 | 5 | Median | Verdict |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---|
+| width 64, 2 layers | 1 | before | 1.15 | 1.16 | 1.81 | 1.05 | 1.16 | 1.16 | faster than before |
+| width 64, 2 layers | 1 | PyTorch | 0.99 | 1.08 | 1.00 | 1.03 | 1.10 | 1.03 | level |
+| width 64, 2 layers | 4 | before | 1.11 | 0.78 | 1.84 | 1.15 | 1.06 | 1.11 | inconclusive |
+| width 64, 2 layers | 4 | PyTorch | 0.88 | 0.64 | 1.77 | 0.86 | 0.80 | 0.86 | inconclusive |
+| width 256, 4 layers | 1 | before | 1.81 | 1.52 | 1.55 | 1.65 | 1.52 | 1.55 | faster than before |
+| width 256, 4 layers | 1 | PyTorch | 1.04 | 0.95 | 1.06 | 0.98 | 0.94 | 0.98 | level |
+| width 256, 4 layers | 4 | before | 3.20 | 2.77 | 1.54 | 2.91 | 2.96 | 2.91 | faster than before |
+| width 256, 4 layers | 4 | PyTorch | 0.69 | 0.74 | 0.45 | 0.89 | 0.69 | 0.69 | PyTorch faster |
+| width 512, 6 layers | 1 | before | 1.45 | 1.43 | 1.47 | 1.45 | 1.51 | 1.45 | faster than before |
+| width 512, 6 layers | 1 | PyTorch | 1.05 | 0.96 | 1.05 | 0.97 | 0.97 | 0.97 | level |
+| width 512, 6 layers | 4 | before | 3.03 | 3.23 | 3.14 | 3.13 | 3.39 | 3.14 | faster than before |
+| width 512, 6 layers | 4 | PyTorch | 0.71 | 0.88 | 0.76 | 0.78 | 0.81 | 0.78 | PyTorch faster |
+
+Milliseconds per step, as the fastest step of all rounds and the median of the rounds' medians:
+
+| Model | Before, 1 thread | After, 1 | PyTorch, 1 | After, 4 threads | PyTorch, 4 |
+|---|---:|---:|---:|---:|---:|
+| width 64, 2 layers | 18.2 / 20.1 | 15.6 / 17.2 | 16.6 / 18.4 | 14.7 / 17.8 | 12.6 / 15.6 |
+| width 256, 4 layers | 284 / 326 | 185 / 198 | 183 / 205 | 103 / 112 | 65 / 83 |
+| width 512, 6 layers | 1,285 / 1,454 | 944 / 991 | 887 / 975 | 421 / 461 | 292 / 359 |
+
+4 threads against 1, both "after", in each round: 0.96, 0.67, 1.02, 1.10 and 0.92 at width 64 (level); 1.77, 1.82,
+1.00, 1.76 and 1.95 at width 256 (median 1.77, but inconclusive because of round 3); 2.08, 2.26, 2.14, 2.15 and 2.24
+at width 512 (faster, median 2.15).
+
+**Known limits**
+
+- With 4 threads, PyTorch needs 0.69 times our time at width 256 and 0.78 times at 512. Only large matrix
+  products are shared here.
+- Without `BLOOD_THREADS` there are 12 threads on this laptop, not pinned. One thread's time divided by theirs was
+  1.00 at width 32, 1.03 at 64 and 1.18 at 256 (medians of 5 rounds). At width 128 it was 0.97, 0.80, 0.88, 0.95 and
+  0.90, so slower in every round. In 8 more rounds it was 0.93 to 1.11, with a median of 1.03. All 13 have a
+  median of 0.97, so level, but some runs of a mid-sized model can be slower. `BLOOD_THREADS=4` gave 1.18 there.
+
 ## Training steps, 30 December 2026
 
 These are from before [a backward pass that frees its buffers](#a-backward-pass-that-frees-its-buffers),
@@ -472,7 +523,8 @@ call on a prompt. It changes nothing for a cached call with one new token.
 ## Several threads
 
 `torch.threads.train_step` against `LanguageModel.train_step`, in turn in the same program
-(`torch/examples/bench_threads.blood`), not pinned. The fastest of 8 steps, in milliseconds:
+(`torch/examples/bench_threads.blood`), not pinned. The fastest of 8 steps, in milliseconds. This is the first version,
+which shared products of 8 million multiplications or more among all threads:
 
 | Threads | Width 64, alone | shared | Width 256, alone | shared | Width 512, alone | shared |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -482,11 +534,54 @@ call on a prompt. It changes nothing for a cached call with one new token.
 | 12 | 24.2 | 26.2 | 199 | 163 | 1,113 | 555 |
 
 4 threads, as many as this laptop has fast cores, make a step 1.6 times faster at width 256 and 2.1 at 512. At width
-64 threads don't help, and 12 can make it 8% slower. 12 is what Blood uses here unless `BLOOD_THREADS` says otherwise.
+64 threads don't help, and 12 could make it 8% slower. 12 is what Blood uses here unless `BLOOD_THREADS` says otherwise.
 PyTorch gained more from 6 threads in the older [training steps](#training-steps): 3.2 and 3.0 times. Here only matrix
 products are shared.
 
 Single products with 4 threads were 1.7 to 2.8 times faster from 2 to 8 million multiplications and 2.6 to 3.3
 times from 30 million on; below 1 million they were slower. Whole steps need more: sharing everything from 2 million
 on made steps at width 64 13 to 25% slower with 12 threads, and from 8 million on, as in the table, still 8%. So each
-thread now gets at least 16 million, and products below 32 million stay on one thread.
+thread now gets at least 16 million, and products below 32 million stay on one thread. The newest figures are in
+[Before, after and PyTorch](#before-after-and-pytorch-30-december-2026).
+
+## Small matrix products
+
+Two changes for products just under the size at which packing used to start, 32,768 multiplications:
+
+- `pack_b` copies a transposed matrix in blocks of 8 by 8 instead of one column at a time.
+- A smaller product is packed too if it fills its tiles (`fills_tiles` in `torch/kernels.blood`). The rule is fitted to
+  timings of 315 shapes in the three layouts. By those timings it makes them 15% faster on average, and the worst
+  shape 11% slower.
+
+One thread, builds in random order, pinned to CPU 4. The fastest run and the median, in milliseconds:
+
+| Case | Runs | Before min | After min | Faster by | Before median | After median | Faster by |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 26,784 parameters, 20 updates | 22 | 26.2 | 25.6 | 3% | 26.9 | 26.0 | 3% |
+| 26,784 parameters, validation | 22 | 27.0 | 26.6 | 1% | 27.6 | 27.2 | 1% |
+| 26,784 parameters, 32 tokens | 22 | 2.16 | 1.97 | 9% | 2.20 | 2.00 | 9% |
+| train w64-l2 | 5 | 16.5 | 15.8 | 4% | 16.6 | 16.4 | 1% |
+| train w256-l4 | 5 | 202 | 190 | 6% | 210 | 202 | 3% |
+
+Attention over 24, 64 and 256 tokens became 11%, 5% and 3% faster (fastest of 5 runs). Operations without a matrix
+product stayed within 3%.
+
+In 5 more rounds with nothing else running, generation was 1.09, 1.12, 1.12, 1.05 and 1.09 times faster.
+
+The aim was 5% on the small model. Only generation reaches it, because recomputing 24 tokens uses products of just
+this size. For validation, the blocks alone did slightly better: 2%.
+
+## Where a step goes now
+
+The fastest of 10 steps with the first version of `torch.threads`, timing every matrix product in a scratch copy:
+
+| Threads | Width | Step | Matrix products | Clipping and Adam | Everything else |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 64 | 17.2 ms | 58% | 2% | 39% |
+| 1 | 256 | 219 ms | 73% | 5% | 23% |
+| 1 | 512 | 1,052 ms | 79% | 4% | 16% |
+| 4 | 64 | 14.5 ms | 54% | 2% | 43% |
+| 4 | 256 | 103 ms | 58% | 7% | 36% |
+| 4 | 512 | 494 ms | 62% | 7% | 31% |
+
+Matrix products still take the most time with 4 threads, so the other operations stay on one thread for now.

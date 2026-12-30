@@ -49,6 +49,7 @@ pub const PRODUCT_DEPTH: u64 = KC
 
 /// Whether `add_to` packs the matrices. Only then do `pack_columns` and `add_rows` give the same bits.
 pub fn Product.is_packed(p: Product) -> bool {
+    if fills_tiles(p.m, p.n, p.k) { return true }
     if p.a_flipped { return !is_small(p.k, p.m, p.n) }
     if p.b_flipped { return !is_small(p.m, p.n, p.k) }
     !is_small(p.m, p.k, p.n)

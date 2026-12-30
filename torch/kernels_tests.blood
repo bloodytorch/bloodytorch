@@ -76,3 +76,29 @@ test "products of one row skip packing whatever their size, and match the scalar
     matmul_grad_right(1, k, n, a, g, mut db, mut gemm_scratch())
     assert all_close(db, ref_matmul(k, 1, n, a, g), 0.0001f32)
 }
+
+test "small products are packed only if they fill their tiles" {
+    assert fills_tiles(12, 16, 16) && fills_tiles(24, 32, 32)
+    for (rows, columns, depth) in [(6u64, 16u64, 64u64), (24, 8, 64), (24, 24, 32), (24, 32, 2), (12, 16, 8)] {
+        assert !fills_tiles(rows, columns, depth)
+    }
+}
+
+test "small packed products and their gradients match the scalar reference" {
+    let rng = std.rand.seeded(6)
+    // 18 fills whole rows of tiles, 16 and 32 whole columns.
+    let (m, k, n) = (18u64, 16u64, 32u64)
+    assert is_small(m, k, n) && fills_tiles(m, n, k) && fills_tiles(m, k, n)
+    let a = Tensor.randn([m * k], 1.0f32, mut rng).data
+    let b = Tensor.randn([k * n], 1.0f32, mut rng).data
+    let g = Tensor.randn([m * n], 1.0f32, mut rng).data
+    let c = Vec.filled<f32>(m * n, 0.0f32)
+    matmul_add(m, k, n, a, b, mut c, mut gemm_scratch())
+    assert all_close(c, ref_matmul(m, k, n, a, b), 0.0001f32)
+    let da = Vec.filled<f32>(m * k, 0.0f32)
+    matmul_grad_left(m, k, n, g, b, mut da, mut gemm_scratch())
+    assert all_close(da, ref_matmul(m, n, k, g, flip(k, n, b)), 0.0001f32)
+    let db = Vec.filled<f32>(k * n, 0.0f32)
+    matmul_grad_right(m, k, n, a, g, mut db, mut gemm_scratch())
+    assert all_close(db, ref_matmul(k, m, n, flip(m, k, a), g), 0.0001f32)
+}

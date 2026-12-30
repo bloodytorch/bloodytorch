@@ -31,14 +31,33 @@ test "training steps give the bits of LanguageModel.train_step" {
     provide { std.tasks.PoolTasks, Wide(2) } { assert after_training(.None, true)? == after_training(.None, false)? }
 }
 
-test "a mixture of experts trains as with LanguageModel.train_step, up to rounding" {
+test "a mixture of experts has the losses of LanguageModel.train_step, up to rounding" {
     let experts = torch.models.Experts { count: 4, top_k: 1 }
     provide { std.tasks.PoolTasks, Wide(2) } {
-        let (losses, params) = after_training(.Some(experts), true)?
-        let (want_losses, want_params) = after_training(.Some(experts), false)?
-        for i in 0..losses.len() { assert (losses[i] - want_losses[i]).abs() <= 0.0001f32 }
-        for i in 0..params.len() {
-            for j in 0..params[i].len() { assert (params[i][j] - want_params[i][j]).abs() <= 0.0001f32 }
+        let (losses, _) = after_training(.Some(experts), true)?
+        let (want, _) = after_training(.Some(experts), false)?
+        for i in 0..losses.len() { assert (losses[i] - want[i]).abs() <= 0.0001f32 }
+    }
+}
+
+// Gradients, not trained parameters: a key's bias has a gradient of 0 but for rounding, which Adam turns
+// into whole steps in either direction.
+test "a mixture of experts has the gradients of an ordinary tape, up to rounding" {
+    let p = torch.Params.new()
+    let m = small_model(.Some(torch.models.Experts { count: 4, top_k: 1 }), mut p)
+    let ids = [i * i % VOCAB for i in 0..12]
+    let targets = [(i + 1) * (i + 1) % VOCAB for i in 0..12]
+    let ordinary = p.training_tape(0)
+    let loss = m.loss(mut ordinary, ids, targets, 2)?
+    let want = torch.Tape.backward_params(move ordinary, loss)?
+    let lazy = p.graph(.Some(0))
+    let same_loss = m.loss(mut lazy, ids, targets, 2)?
+    provide { std.tasks.PoolTasks, Wide(2), Threaded } {
+        lazy.run()
+        let got = torch.Tape.backward_params_with(move lazy, same_loss)?
+        for i in 0..p.len() {
+            assert got[i].len() == want[i].len()
+            for j in 0..got[i].len() { assert (got[i][j] - want[i][j]).abs() <= 0.000001f32 }
         }
     }
 }
