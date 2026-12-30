@@ -1,0 +1,937 @@
+/// The GPU programs. In each, `n` counts output elements and there is one thread per element,
+/// except in the row kernels, where each block of threads handles one row.
+namespace torch.cuda
+
+/// Every kernel, with its arguments. Names ending in `Add` add to `out`; the others replace it.
+@derive(Copy, Eq)
+pub enum Kernel {
+    /// `out[i] = a[i] + b[i % nb]`: out, a, b, n, nb. Also `Sub` and `Mul`.
+    Add
+    Sub
+    Mul
+    /// `out[i] += a[i] * b[i % nb]`: out, a, b, n, nb.
+    MulAdd
+    /// `out[i] = by * a[i]`: out, a, n, by.
+    Scale
+    ScaleAdd
+    /// `out[i] += by * sum over r of a[r * n + i]`: out, a, n, rows, by.
+    ColumnsAdd
+    /// `out[i] += sum over r of a[r * n + i] * b[r * n + i]`: out, a, b, n, rows.
+    ColumnsMulAdd
+    /// `out[i] += a[0]`: out, a, n.
+    SpreadAdd
+    /// `out[i, j] += sum over k of a[i, k] * b[k, j]`: out, a, b, m, k, n, batches.
+    MatmulAdd
+    /// The same with `a` stored `[k, i]`.
+    MatmulFlippedAdd
+    /// Swaps two dimensions: out, a, n, rows, between, columns, inner, where `a` is
+    /// `[.., rows, between, columns, inner]`.
+    Transpose
+    TransposeAdd
+    /// Copies `n / len` runs of `len`: out, a, n, len, out step, out start, a step, a start.
+    Copy
+    CopyAdd
+    /// Activation number `kind`: out, a, n, kind, parameter.
+    Activate
+    /// Its gradient: out, g, x, y, n, kind, parameter.
+    ActivateBack
+    /// Minus infinity for later positions: out, a, n, queries, keys.
+    CausalMask
+    /// Minus infinity where `keep` is 0: out, a, keep, n.
+    Mask
+    /// Minus infinity below the `k` largest of each row: out, a, n, width, k.
+    TopK
+    /// `out[i] += g[i]` where `y[i]` isn't minus infinity: out, g, y, n.
+    MaskBack
+    /// Rotates pairs: out, a, turns, n, width, time, sign.
+    Rotary
+    RotaryAdd
+    /// Repeats runs of `each`: out, a, n, each, times.
+    Repeat
+    /// Adds repeated runs together: out, g, n, each, times.
+    RepeatBack
+    /// out, a, n, seed, cut, up.
+    Dropout
+    DropoutAdd
+    /// `out[r, i] = table[ids[r], i]`: out, table, ids, n, width.
+    Pick
+    PickAdd
+    /// `out[ids[u], i] += sum of a[rows[j], i] for j in starts[u]..starts[u + 1]`: out, a, ids,
+    /// starts, rows, n, width.
+    GatherAdd
+    /// Adam: p, g, mean, square, largest square, n, gradient scale, weight decay, the six numbers
+    /// of `torch.optim.AdamStep`, eps.
+    Adam
+    /// `Adam` that keeps and uses the largest square; `Adam` ignores it.
+    AdamAmsgrad
+    /// Row kernel, `out[r] = sum of row r of a`: out, a, n, width.
+    RowSum
+    RowSquares
+    /// Row kernel: out, a, width.
+    Softmax
+    /// Row kernel: out, g, y, width.
+    SoftmaxBack
+    /// Row kernel: out, x, gain, bias, width, eps.
+    LayerNorm
+    /// Row kernel, which also writes the normalized `x` to `z`: out, z, g, x, gain, width, eps.
+    LayerNormBack
+    /// Like `LayerNorm`, with `bias` unused.
+    RmsNorm
+    RmsNormBack
+    /// Row kernel, one loss per row, 0 where the target is `NO_TARGET`: out, x, targets, width.
+    CrossEntropy
+    /// Row kernel: out, x, targets, width, g, 1 / counted.
+    CrossEntropyBack
+}
+
+/// Marks a row that `CrossEntropy` skips.
+pub const NO_TARGET: u64 = 0xffff_ffff
+
+priv const KERNELS: [Kernel; 42] = [
+    .Add, .Sub, .Mul, .MulAdd, .Scale, .ScaleAdd, .ColumnsAdd, .ColumnsMulAdd, .SpreadAdd, .MatmulAdd
+    .MatmulFlippedAdd, .Transpose, .TransposeAdd, .Copy, .CopyAdd, .Activate, .ActivateBack, .CausalMask, .Mask, .TopK
+    .MaskBack, .Rotary, .RotaryAdd, .Repeat, .RepeatBack, .Dropout, .DropoutAdd, .Pick, .PickAdd, .GatherAdd
+    .Adam, .AdamAmsgrad, .RowSum, .RowSquares, .Softmax, .SoftmaxBack, .LayerNorm, .LayerNormBack, .RmsNorm, .RmsNormBack, .CrossEntropy
+    .CrossEntropyBack
+]
+
+priv fn kernel_index(k: Kernel) -> u64 {
+    for i in 0..KERNELS.len() {
+        if KERNELS[i] == k { return i }
+    }
+    0
+}
+
+/// The names and the text of every kernel, in the order of `KERNELS`.
+priv fn all_kernels() -> (Vec<str>, str) {
+    let a = Asm.new()
+    let names: Vec<str> = []
+    for k in KERNELS {
+        write_kernel(mut a, k)
+        let name = "kernel${names.len()}"
+        a.finish(name)
+        names.push(name)
+    }
+    (names, std.text.from_utf8_lossy(a.text.view_of()))
+}
+
+priv fn write_kernel(mut a: Asm, k: Kernel) {
+    match k {
+        .Add => write_binary(mut a, "add")
+        .Sub => write_binary(mut a, "sub")
+        .Mul => write_binary(mut a, "mul")
+        .MulAdd => write_mul_add(mut a)
+        .Scale => write_scale(mut a, false)
+        .ScaleAdd => write_scale(mut a, true)
+        .ColumnsAdd => write_columns(mut a)
+        .ColumnsMulAdd => write_columns_mul(mut a)
+        .SpreadAdd => write_spread(mut a)
+        .MatmulAdd => write_matmul(mut a, false)
+        .MatmulFlippedAdd => write_matmul(mut a, true)
+        .Transpose => write_transpose(mut a, false)
+        .TransposeAdd => write_transpose(mut a, true)
+        .Copy => write_copy(mut a, false)
+        .CopyAdd => write_copy(mut a, true)
+        .Activate => write_activate(mut a)
+        .ActivateBack => write_activate_back(mut a)
+        .CausalMask => write_causal_mask(mut a)
+        .Mask => write_mask(mut a)
+        .TopK => write_top_k(mut a)
+        .MaskBack => write_mask_back(mut a)
+        .Rotary => write_rotary(mut a, false)
+        .RotaryAdd => write_rotary(mut a, true)
+        .Repeat => write_repeat(mut a)
+        .RepeatBack => write_repeat_back(mut a)
+        .Dropout => write_dropout(mut a, false)
+        .DropoutAdd => write_dropout(mut a, true)
+        .Pick => write_pick(mut a, false)
+        .PickAdd => write_pick(mut a, true)
+        .GatherAdd => write_gather(mut a)
+        .Adam => write_adam(mut a, false)
+        .AdamAmsgrad => write_adam(mut a, true)
+        .RowSum => write_row_sum(mut a, false)
+        .RowSquares => write_row_sum(mut a, true)
+        .Softmax => write_softmax(mut a)
+        .SoftmaxBack => write_softmax_back(mut a)
+        .LayerNorm => write_norm(mut a, true)
+        .LayerNormBack => write_norm_back(mut a, true)
+        .RmsNorm => write_norm(mut a, false)
+        .RmsNormBack => write_norm_back(mut a, false)
+        .CrossEntropy => write_cross_entropy(mut a)
+        .CrossEntropyBack => write_cross_entropy_back(mut a)
+    }
+}
+
+priv const MINUS_INFINITY: f32 = -std.f32.INFINITY
+
+priv fn put(mut a: Asm, add: bool, out: str, i: str, value: str) { if add { a.accumulate(out, i, value) } else { a.store(out, i, value) } }
+
+priv fn write_binary(mut a: Asm, op: str) {
+    let (out, x, y) = (a.pointer_arg(0), a.pointer_arg(1), a.pointer_arg(2))
+    let (n, nb) = (a.int_arg(3), a.int_arg(4))
+    let i = a.thread(n)
+    let j = a.rem(i, nb)
+    let u = a.load(x, i)
+    let v = a.load(y, j)
+    let r = a.float(op, u, v)
+    a.store(out, i, r)
+}
+
+priv fn write_mul_add(mut a: Asm) {
+    let (out, x, y) = (a.pointer_arg(0), a.pointer_arg(1), a.pointer_arg(2))
+    let (n, nb) = (a.int_arg(3), a.int_arg(4))
+    let i = a.thread(n)
+    let j = a.rem(i, nb)
+    let u = a.load(x, i)
+    let v = a.load(y, j)
+    let r = a.float("mul", u, v)
+    a.accumulate(out, i, r)
+}
+
+priv fn write_scale(mut a: Asm, add: bool) {
+    let (out, x) = (a.pointer_arg(0), a.pointer_arg(1))
+    let n = a.int_arg(2)
+    let by = a.float_arg(3)
+    let i = a.thread(n)
+    let u = a.load(x, i)
+    let r = a.float("mul", u, by)
+    put(mut a, add, out, i, r)
+}
+
+priv fn write_columns(mut a: Asm) {
+    let (out, x) = (a.pointer_arg(0), a.pointer_arg(1))
+    let (n, rows) = (a.int_arg(2), a.int_arg(3))
+    let by = a.float_arg(4)
+    let i = a.thread(n)
+    let sum = a.variable(lit(0.0f32))
+    let l = a.begin_loop("0", rows, "1")
+    let at = a.mad(l.index, n, i)
+    let u = a.load(x, at)
+    let next = a.float("add", sum, u)
+    a.assign(sum, next)
+    a.end_loop(l)
+    let r = a.float("mul", sum, by)
+    a.accumulate(out, i, r)
+}
+
+priv fn write_columns_mul(mut a: Asm) {
+    let (out, x, y) = (a.pointer_arg(0), a.pointer_arg(1), a.pointer_arg(2))
+    let (n, rows) = (a.int_arg(3), a.int_arg(4))
+    let i = a.thread(n)
+    let sum = a.variable(lit(0.0f32))
+    let l = a.begin_loop("0", rows, "1")
+    let at = a.mad(l.index, n, i)
+    let u = a.load(x, at)
+    let v = a.load(y, at)
+    let next = a.fma(u, v, sum)
+    a.assign(sum, next)
+    a.end_loop(l)
+    a.accumulate(out, i, sum)
+}
+
+priv fn write_spread(mut a: Asm) {
+    let (out, x) = (a.pointer_arg(0), a.pointer_arg(1))
+    let n = a.int_arg(2)
+    let i = a.thread(n)
+    let u = a.load(x, "0")
+    a.accumulate(out, i, u)
+}
+
+priv fn write_matmul(mut a: Asm, flipped: bool) {
+    let (out, left, right) = (a.pointer_arg(0), a.pointer_arg(1), a.pointer_arg(2))
+    let (m, k, n, batches) = (a.int_arg(3), a.int_arg(4), a.int_arg(5), a.int_arg(6))
+    let each = a.mul(m, n)
+    let count = a.mul(each, batches)
+    let id = a.thread(count)
+    let batch = a.div(id, each)
+    let rest = a.rem(id, each)
+    let i = a.div(rest, n)
+    let j = a.rem(rest, n)
+    let left_size = a.mul(m, k)
+    let right_size = a.mul(k, n)
+    let left_from = a.mul(batch, left_size)
+    let from = if flipped { a.add(left_from, i) } else { a.mad(i, k, left_from) }
+    let left_step: str = if flipped { m.clone() } else { "1" }
+    let right_from = a.mad(batch, right_size, j)
+    let left_at = a.address(left, from)
+    let right_at = a.address(right, right_from)
+    let left_bytes = a.make("d", "mul.wide.u32", "$left_step, 4")
+    let right_bytes = a.make("d", "mul.wide.u32", "$n, 4")
+    let sum = a.variable(lit(0.0f32))
+    let whole = a.make("r", "and.b32", "$k, 0xfffffff8")
+    // Eight steps per turn.
+    let l = a.begin_loop("0", whole, "8")
+    for _i in 0..8 { write_matmul_step(mut a, sum, left_at, left_bytes, right_at, right_bytes) }
+    a.end_loop(l)
+    let r = a.begin_loop(whole, k, "1")
+    write_matmul_step(mut a, sum, left_at, left_bytes, right_at, right_bytes)
+    a.end_loop(r)
+    a.accumulate(out, id, sum)
+}
+
+priv fn write_matmul_step(mut a: Asm, sum: str, left_at: str, left_bytes: str, right_at: str, right_bytes: str) {
+    let x = a.make("f", "ld.global.f32", "[$left_at]")
+    let y = a.make("f", "ld.global.f32", "[$right_at]")
+    a.line("fma.rn.f32 $sum, $x, $y, $sum;")
+    a.line("add.u64 $left_at, $left_at, $left_bytes;")
+    a.line("add.u64 $right_at, $right_at, $right_bytes;")
+}
+
+priv fn write_transpose(mut a: Asm, add: bool) {
+    let (out, x) = (a.pointer_arg(0), a.pointer_arg(1))
+    let (n, rows, between, columns, inner) = (a.int_arg(2), a.int_arg(3), a.int_arg(4), a.int_arg(5), a.int_arg(6))
+    let id = a.thread(n)
+    // The output is `[outer, columns, between, rows, inner]`.
+    let i = a.rem(id, inner)
+    let q = a.div(id, inner)
+    let r = a.rem(q, rows)
+    let q2 = a.div(q, rows)
+    let b = a.rem(q2, between)
+    let q3 = a.div(q2, between)
+    let c = a.rem(q3, columns)
+    let o = a.div(q3, columns)
+    let s1 = a.mad(o, rows, r)
+    let s2 = a.mad(s1, between, b)
+    let s3 = a.mad(s2, columns, c)
+    let at = a.mad(s3, inner, i)
+    let v = a.load(x, at)
+    put(mut a, add, out, id, v)
+}
+
+priv fn write_copy(mut a: Asm, add: bool) {
+    let (out, x) = (a.pointer_arg(0), a.pointer_arg(1))
+    let (n, len, out_step, out_start, step, start) = (a.int_arg(2), a.int_arg(3), a.int_arg(4), a.int_arg(5), a.int_arg(6), a.int_arg(7))
+    let id = a.thread(n)
+    let i = a.rem(id, len)
+    let o = a.div(id, len)
+    let to = a.mad(o, out_step, i)
+    let to_at = a.add(to, out_start)
+    let from = a.mad(o, step, i)
+    let from_at = a.add(from, start)
+    let v = a.load(x, from_at)
+    put(mut a, add, out, to_at, v)
+}
+
+/// The number that `Activate` knows an activation by, and its parameter.
+priv fn activation_number(k: torch.Activation) -> (u64, f32) {
+    match k {
+        .Identity => (0, 0.0f32)
+        .Relu => (10, 0.0f32)
+        .LeakyRelu(slope) => (1, slope)
+        .Elu(alpha) => (2, alpha)
+        .Gelu => (3, 0.0f32)
+        .GeluTanh => (4, 0.0f32)
+        .Silu => (5, 0.0f32)
+        .Mish => (6, 0.0f32)
+        .Softplus => (7, 0.0f32)
+        .SoftplusUpTo(threshold) => (11, threshold)
+        .Tanh => (8, 0.0f32)
+        .Sigmoid => (9, 0.0f32)
+    }
+}
+
+priv const ACTIVATIONS: u64 = 12
+
+/// Writes `result = formula(number)` for the activation whose number is in `kind`.
+priv fn write_choice(mut a: Asm, kind: str, result: str, formula: |mut Asm, u64| -> str) {
+    for number in 0..ACTIVATIONS {
+        let p = a.test("ne", kind, "$number")
+        let skip = "skip${a.next}"
+        a.line("@$p bra $skip;")
+        let v = formula(mut a, number)
+        a.assign(result, v)
+        a.line("$skip:")
+    }
+}
+
+/// `tanh(sqrt(2 / pi) * (x + 0.044715 * x^3))`.
+priv fn write_gelu_tanh(mut a: Asm, x: str) -> str {
+    let xx = a.float("mul", x, x)
+    let c = a.fma(xx, lit(0.044715f32), lit(1.0f32))
+    let y = a.float("mul", x, c)
+    let z = a.float("mul", y, lit(0.79788456f32))
+    a.tanh(z)
+}
+
+priv fn write_formula(mut a: Asm, number: u64, x: str, param: str) -> str {
+    let one = lit(1.0f32)
+    let positive = a.float_test("gt", x, lit(0.0f32))
+    match number {
+        1 => {
+            let low = a.float("mul", x, param)
+            a.choose(x, low, positive)
+        }
+        2 => {
+            let e = a.exp(x)
+            let d = a.float("sub", e, one)
+            let low = a.float("mul", d, param)
+            a.choose(x, low, positive)
+        }
+        3 => {
+            let c = a.normal_cdf(x)
+            a.float("mul", x, c)
+        }
+        4 => {
+            let th = write_gelu_tanh(mut a, x)
+            let s = a.float("add", th, one)
+            let h = a.float("mul", x, lit(0.5f32))
+            a.float("mul", h, s)
+        }
+        5 => {
+            let s = a.logistic(x)
+            a.float("mul", x, s)
+        }
+        6 => {
+            let s = a.softplus(x)
+            let th = a.tanh(s)
+            a.float("mul", x, th)
+        }
+        7 => a.softplus(x)
+        8 => a.tanh(x)
+        9 => a.logistic(x)
+        10 => {
+            // Not `LeakyRelu` with slope 0, which gives NaN at minus infinity.
+            let negative = a.float_test("le", x, lit(0.0f32))
+            a.choose(lit(0.0f32), x, negative)
+        }
+        11 => {
+            let above = a.float_test("gt", x, param)
+            let s = a.softplus(x)
+            a.choose(x, s, above)
+        }
+        _ => x.clone()
+    }
+}
+
+/// The derivative at `x`, where `y` is the activation there.
+priv fn write_slope(mut a: Asm, number: u64, x: str, y: str, param: str) -> str {
+    let one = lit(1.0f32)
+    let positive = a.float_test("gt", x, lit(0.0f32))
+    match number {
+        1 => a.choose(one, param, positive)
+        2 => {
+            let low = a.float("add", y, param)
+            a.choose(one, low, positive)
+        }
+        3 => {
+            let c = a.normal_cdf(x)
+            let h = a.float("mul", x, lit(-0.5f32))
+            let p = a.float("mul", h, x)
+            let e = a.exp(p)
+            let d = a.float("mul", e, lit(0.39894228f32))
+            a.fma(x, d, c)
+        }
+        4 => {
+            let th = write_gelu_tanh(mut a, x)
+            let s = a.float("add", th, one)
+            let first = a.float("mul", s, lit(0.5f32))
+            let minus = a.negate(th)
+            let bell = a.fma(minus, th, one)
+            let xx = a.float("mul", x, x)
+            let inner = a.fma(xx, lit(0.134145f32), one)
+            let q = a.float("mul", inner, lit(0.39894228f32))
+            let r = a.float("mul", q, bell)
+            a.fma(x, r, first)
+        }
+        5 => {
+            let s = a.logistic(x)
+            let rest = a.float("sub", one, s)
+            a.fma(y, rest, s)
+        }
+        6 => {
+            let s = a.softplus(x)
+            let th = a.tanh(s)
+            let minus = a.negate(th)
+            let bell = a.fma(minus, th, one)
+            let l = a.logistic(x)
+            let r = a.float("mul", bell, l)
+            a.fma(x, r, th)
+        }
+        7 => a.logistic(x)
+        8 => {
+            let minus = a.negate(y)
+            a.fma(minus, y, one)
+        }
+        9 => {
+            let rest = a.float("sub", one, y)
+            a.float("mul", y, rest)
+        }
+        10 => {
+            let negative = a.float_test("le", x, lit(0.0f32))
+            a.choose(lit(0.0f32), one, negative)
+        }
+        11 => {
+            let above = a.float_test("gt", x, param)
+            let l = a.logistic(x)
+            a.choose(one, l, above)
+        }
+        _ => one.clone()
+    }
+}
+
+priv fn write_activate(mut a: Asm) {
+    let (out, x) = (a.pointer_arg(0), a.pointer_arg(1))
+    let (n, kind) = (a.int_arg(2), a.int_arg(3))
+    let param = a.float_arg(4)
+    let i = a.thread(n)
+    let u = a.load(x, i)
+    let r = a.variable(lit(0.0f32))
+    write_choice(mut a, kind, r) { mut b, number => write_formula(mut b, number, u, param) }
+    a.store(out, i, r)
+}
+
+priv fn write_activate_back(mut a: Asm) {
+    let (out, g, x, y) = (a.pointer_arg(0), a.pointer_arg(1), a.pointer_arg(2), a.pointer_arg(3))
+    let (n, kind) = (a.int_arg(4), a.int_arg(5))
+    let param = a.float_arg(6)
+    let i = a.thread(n)
+    let u = a.load(x, i)
+    let v = a.load(y, i)
+    let r = a.variable(lit(0.0f32))
+    write_choice(mut a, kind, r) { mut b, number => write_slope(mut b, number, u, v, param) }
+    let gi = a.load(g, i)
+    let d = a.float("mul", gi, r)
+    a.accumulate(out, i, d)
+}
+
+priv fn write_causal_mask(mut a: Asm) {
+    let (out, x) = (a.pointer_arg(0), a.pointer_arg(1))
+    let (n, queries, keys) = (a.int_arg(2), a.int_arg(3), a.int_arg(4))
+    let i = a.thread(n)
+    let key = a.rem(i, keys)
+    let row = a.div(i, keys)
+    let q = a.rem(row, queries)
+    let past = a.sub(keys, queries)
+    let last = a.add(q, past)
+    let hidden = a.test("gt", key, last)
+    let u = a.load(x, i)
+    let r = a.choose(lit(MINUS_INFINITY), u, hidden)
+    a.store(out, i, r)
+}
+
+priv fn write_mask(mut a: Asm) {
+    let (out, x, keep) = (a.pointer_arg(0), a.pointer_arg(1), a.pointer_arg(2))
+    let n = a.int_arg(3)
+    let i = a.thread(n)
+    let k = a.load_int(keep, i)
+    let kept = a.test("ne", k, "0")
+    let u = a.load(x, i)
+    let r = a.choose(u, lit(MINUS_INFINITY), kept)
+    a.store(out, i, r)
+}
+
+priv fn write_top_k(mut a: Asm) {
+    let (out, x) = (a.pointer_arg(0), a.pointer_arg(1))
+    let (n, width, k) = (a.int_arg(2), a.int_arg(3), a.int_arg(4))
+    let id = a.thread(n)
+    let i = a.rem(id, width)
+    let from = a.sub(id, i)
+    let u = a.load(x, id)
+    // How many come first: larger ones, and equal ones that are earlier.
+    let ahead = a.make("r", "mov.u32", "0")
+    let l = a.begin_loop("0", width, "1")
+    let at = a.add(from, l.index)
+    let v = a.load(x, at)
+    let larger = a.float_test("gt", v, u)
+    let equal = a.float_test("eq", v, u)
+    let earlier = a.test("lt", l.index, i)
+    let tied = a.make("p", "and.pred", "$equal, $earlier")
+    let first = a.make("p", "or.pred", "$larger, $tied")
+    a.line("@$first add.u32 $ahead, $ahead, 1;")
+    a.end_loop(l)
+    let kept = a.test("lt", ahead, k)
+    let r = a.choose(u, lit(MINUS_INFINITY), kept)
+    a.store(out, id, r)
+}
+
+priv fn write_mask_back(mut a: Asm) {
+    let (out, g, y) = (a.pointer_arg(0), a.pointer_arg(1), a.pointer_arg(2))
+    let n = a.int_arg(3)
+    let i = a.thread(n)
+    let v = a.load(y, i)
+    let hidden = a.float_test("eq", v, lit(MINUS_INFINITY))
+    a.stop_if(hidden)
+    let gi = a.load(g, i)
+    a.accumulate(out, i, gi)
+}
+
+priv fn write_rotary(mut a: Asm, add: bool) {
+    let (out, x, turns) = (a.pointer_arg(0), a.pointer_arg(1), a.pointer_arg(2))
+    let (n, width, time) = (a.int_arg(3), a.int_arg(4), a.int_arg(5))
+    let sign = a.float_arg(6)
+    let id = a.thread(n)
+    let i = a.rem(id, width)
+    let row = a.div(id, width)
+    let position = a.rem(row, time)
+    let half = a.make("r", "shr.u32", "$width, 1")
+    let pair = a.rem(i, half)
+    // `turns` holds a sine and a cosine for each position and pair.
+    let turn = a.mad(position, half, pair)
+    let sine_at = a.add(turn, turn)
+    let cosine_at = a.add(sine_at, "1")
+    let plain = a.load(turns, sine_at)
+    let sine = a.float("mul", plain, sign)
+    let cosine = a.load(turns, cosine_at)
+    let from = a.sub(id, i)
+    let first_at = a.add(from, pair)
+    let second_at = a.add(first_at, half)
+    let u = a.load(x, first_at)
+    let v = a.load(x, second_at)
+    let vs = a.float("mul", v, sine)
+    let minus = a.negate(vs)
+    let first = a.fma(u, cosine, minus)
+    let us = a.float("mul", u, sine)
+    let second = a.fma(v, cosine, us)
+    let is_first = a.test("lt", i, half)
+    let r = a.choose(first, second, is_first)
+    put(mut a, add, out, id, r)
+}
+
+priv fn write_repeat(mut a: Asm) {
+    let (out, x) = (a.pointer_arg(0), a.pointer_arg(1))
+    let (n, each, times) = (a.int_arg(2), a.int_arg(3), a.int_arg(4))
+    let id = a.thread(n)
+    let i = a.rem(id, each)
+    let run = a.div(id, each)
+    let from = a.div(run, times)
+    let at = a.mad(from, each, i)
+    let v = a.load(x, at)
+    a.store(out, id, v)
+}
+
+priv fn write_repeat_back(mut a: Asm) {
+    let (out, g) = (a.pointer_arg(0), a.pointer_arg(1))
+    let (n, each, times) = (a.int_arg(2), a.int_arg(3), a.int_arg(4))
+    let id = a.thread(n)
+    let i = a.rem(id, each)
+    let run = a.div(id, each)
+    let first = a.mul(run, times)
+    let sum = a.variable(lit(0.0f32))
+    let l = a.begin_loop("0", times, "1")
+    let from = a.add(first, l.index)
+    let at = a.mad(from, each, i)
+    let v = a.load(g, at)
+    let next = a.float("add", sum, v)
+    a.assign(sum, next)
+    a.end_loop(l)
+    a.accumulate(out, id, sum)
+}
+
+/// The same hash as `torch`'s `dropout_keeps`.
+priv fn write_dropout(mut a: Asm, add: bool) {
+    let (out, x) = (a.pointer_arg(0), a.pointer_arg(1))
+    let (n, seed, cut) = (a.int_arg(2), a.int_arg(3), a.int_arg(4))
+    let up = a.float_arg(5)
+    let i = a.thread(n)
+    let h0 = a.mul(i, "0x9e3779b1")
+    let h = a.make("r", "xor.b32", "$h0, $seed")
+    let steps: [(str, str); 2] = [("16", "0x85ebca6b"), ("13", "0xc2b2ae35")]
+    for s in steps {
+        let high = a.make("r", "shr.u32", "$h, ${s.0}")
+        let mixed = a.make("r", "xor.b32", "$h, $high")
+        h = a.mul(mixed, s.1)
+    }
+    let high = a.make("r", "shr.u32", "$h, 16")
+    let hash = a.make("r", "xor.b32", "$h, $high")
+    let kept = a.test("ge", hash, cut)
+    let u = a.load(x, i)
+    let scaled = a.float("mul", u, up)
+    let r = a.choose(scaled, lit(0.0f32), kept)
+    put(mut a, add, out, i, r)
+}
+
+priv fn write_pick(mut a: Asm, add: bool) {
+    let (out, table, ids) = (a.pointer_arg(0), a.pointer_arg(1), a.pointer_arg(2))
+    let (n, width) = (a.int_arg(3), a.int_arg(4))
+    let id = a.thread(n)
+    let i = a.rem(id, width)
+    let r = a.div(id, width)
+    let row = a.load_int(ids, r)
+    let at = a.mad(row, width, i)
+    let v = a.load(table, at)
+    put(mut a, add, out, id, v)
+}
+
+priv fn write_gather(mut a: Asm) {
+    let (out, x, ids, starts, rows) = (a.pointer_arg(0), a.pointer_arg(1), a.pointer_arg(2), a.pointer_arg(3), a.pointer_arg(4))
+    let (n, width) = (a.int_arg(5), a.int_arg(6))
+    let id = a.thread(n)
+    let i = a.rem(id, width)
+    let u = a.div(id, width)
+    let after = a.add(u, "1")
+    let from = a.load_int(starts, u)
+    let end = a.load_int(starts, after)
+    let sum = a.variable(lit(0.0f32))
+    let l = a.begin_loop(from, end, "1")
+    let row = a.load_int(rows, l.index)
+    let at = a.mad(row, width, i)
+    let v = a.load(x, at)
+    let next = a.float("add", sum, v)
+    a.assign(sum, next)
+    a.end_loop(l)
+    let to = a.load_int(ids, u)
+    let to_at = a.mad(to, width, i)
+    a.accumulate(out, to_at, sum)
+}
+
+priv fn write_adam(mut a: Asm, amsgrad: bool) {
+    let (p, g, mean, square) = (a.pointer_arg(0), a.pointer_arg(1), a.pointer_arg(2), a.pointer_arg(3))
+    let n = a.int_arg(5)
+    let (by, decay) = (a.float_arg(6), a.float_arg(7))
+    let (keep1, add1, keep2, add2) = (a.float_arg(8), a.float_arg(9), a.float_arg(10), a.float_arg(11))
+    let (size, square_fix, eps) = (a.float_arg(12), a.float_arg(13), a.float_arg(14))
+    let i = a.thread(n)
+    let old = a.load(p, i)
+    let raw = a.load(g, i)
+    let scaled = a.float("mul", raw, by)
+    // Without decay the parameter must stay out of it: infinity times 0 is NaN.
+    let decayed = a.fma(old, decay, scaled)
+    let plain = a.float_test("eq", decay, lit(0.0f32))
+    let gi = a.choose(scaled, decayed, plain)
+    let gg = a.float("mul", gi, gi)
+    let old_mean = a.load(mean, i)
+    let m1 = a.float("mul", gi, add1)
+    let m = a.fma(old_mean, keep1, m1)
+    a.store(mean, i, m)
+    let old_square = a.load(square, i)
+    let s1 = a.float("mul", gg, add2)
+    let s = a.fma(old_square, keep2, s1)
+    a.store(square, i, s)
+    if amsgrad {
+        let largest = a.pointer_arg(4)
+        let before = a.load(largest, i)
+        // Not `max`, which would leave out a NaN.
+        let smaller = a.float_test("le", s, before)
+        s = a.choose(before, s, smaller)
+        a.store(largest, i, s)
+    }
+    let fixed = a.float("mul", s, square_fix)
+    let root = a.make("f", "sqrt.rn.f32", fixed)
+    let below = a.float("add", root, eps)
+    let top = a.float("mul", m, size)
+    let change = a.float("div", top, below)
+    let new = a.float("sub", old, change)
+    a.store(p, i, new)
+}
+
+/// This block's number, which is the row it handles.
+priv fn row_number(mut a: Asm) -> str { a.make("r", "mov.u32", "%ctaid.x") }
+
+/// Runs `body` for the elements of a row that belong to this thread: their place in the row, and
+/// in the whole.
+priv fn each_in_row(mut a: Asm, from: str, width: str, body: |mut Asm, str, str| -> ()) {
+    let tid = a.make("r", "mov.u32", "%tid.x")
+    let l = a.begin_loop(tid, width, "$BLOCK")
+    let at = a.add(from, l.index)
+    body(mut a, l.index, at)
+    a.end_loop(l)
+}
+
+/// Combines `value(place in the whole)` over the row with `op`, for every thread.
+priv fn reduce_row(mut a: Asm, from: str, width: str, op: str, start: f32, value: |mut Asm, str| -> str) -> str {
+    let mine = a.variable(lit(start))
+    each_in_row(mut a, from, width) { mut b, _i, at =>
+        let v = value(mut b, at)
+        let next = b.float(op, mine, v)
+        b.assign(mine, next)
+    }
+    a.block_reduce(op, mine)
+}
+
+priv fn write_row_sum(mut a: Asm, squares: bool) {
+    let (out, x) = (a.pointer_arg(0), a.pointer_arg(1))
+    let (n, width) = (a.int_arg(2), a.int_arg(3))
+    let row = row_number(mut a)
+    let from = a.mul(row, width)
+    // The last row may be shorter.
+    let left = a.sub(n, from)
+    let len = a.make("r", "min.u32", "$width, $left")
+    let sum = reduce_row(mut a, from, len, "add", 0.0f32) { mut b, at =>
+        let v = b.load(x, at)
+        if squares { b.float("mul", v, v) } else { v }
+    }
+    store_once(mut a, out, row, sum)
+}
+
+/// Stores from the first thread of the block only.
+priv fn store_once(mut a: Asm, out: str, i: str, value: str) {
+    let tid = a.make("r", "mov.u32", "%tid.x")
+    let other = a.test("ne", tid, "0")
+    a.stop_if(other)
+    a.store(out, i, value)
+}
+
+/// The largest element of a row, and the sum of `exp(element - largest)`. The largest leaves NaN
+/// out, but the sum is NaN if any element is.
+priv fn write_softmax_sums(mut a: Asm, x: str, from: str, width: str) -> (str, str) {
+    let top = reduce_row(mut a, from, width, "max", MINUS_INFINITY) { mut b, at => b.load(x, at) }
+    let sum = reduce_row(mut a, from, width, "add", 0.0f32) { mut b, at => write_shifted_exp(mut b, x, at, top) }
+    (top, sum)
+}
+
+priv fn write_shifted_exp(mut a: Asm, x: str, at: str, top: str) -> str {
+    let v = a.load(x, at)
+    let d = a.float("sub", v, top)
+    a.exp(d)
+}
+
+priv fn write_softmax(mut a: Asm) {
+    let (out, x) = (a.pointer_arg(0), a.pointer_arg(1))
+    let width = a.int_arg(2)
+    let row = row_number(mut a)
+    let from = a.mul(row, width)
+    let (top, sum) = write_softmax_sums(mut a, x, from, width)
+    each_in_row(mut a, from, width) { mut b, _i, at =>
+        let e = write_shifted_exp(mut b, x, at, top)
+        let share = b.float("div", e, sum)
+        b.store(out, at, share)
+    }
+}
+
+priv fn write_softmax_back(mut a: Asm) {
+    let (out, g, y) = (a.pointer_arg(0), a.pointer_arg(1), a.pointer_arg(2))
+    let width = a.int_arg(3)
+    let row = row_number(mut a)
+    let from = a.mul(row, width)
+    let mixed = reduce_row(mut a, from, width, "add", 0.0f32) { mut b, at =>
+        let u = b.load(g, at)
+        let v = b.load(y, at)
+        b.float("mul", u, v)
+    }
+    each_in_row(mut a, from, width) { mut b, _i, at =>
+        let u = b.load(g, at)
+        let v = b.load(y, at)
+        let d = b.float("sub", u, mixed)
+        let r = b.float("mul", v, d)
+        b.accumulate(out, at, r)
+    }
+}
+
+/// The mean of a row, or 0 unless `centered`, and 1 over its standard deviation around that.
+priv fn write_row_stats(mut a: Asm, x: str, from: str, width: str, eps: str, centered: bool) -> (str, str) {
+    let count = a.make("f", "cvt.rn.f32.u32", width)
+    let mean: str = lit(0.0f32)
+    if centered {
+        let sum = reduce_row(mut a, from, width, "add", 0.0f32) { mut b, at => b.load(x, at) }
+        mean = a.float("div", sum, count)
+    }
+    let squares = reduce_row(mut a, from, width, "add", 0.0f32) { mut b, at =>
+        let v = b.load(x, at)
+        let d = b.float("sub", v, mean)
+        b.float("mul", d, d)
+    }
+    let variance = a.float("div", squares, count)
+    let safe = a.float("add", variance, eps)
+    let root = a.make("f", "sqrt.rn.f32", safe)
+    (mean, a.float("div", lit(1.0f32), root))
+}
+
+priv fn write_norm(mut a: Asm, centered: bool) {
+    let (out, x, gain, bias) = (a.pointer_arg(0), a.pointer_arg(1), a.pointer_arg(2), a.pointer_arg(3))
+    let width = a.int_arg(4)
+    let eps = a.float_arg(5)
+    let row = row_number(mut a)
+    let from = a.mul(row, width)
+    let (mean, inverse) = write_row_stats(mut a, x, from, width, eps, centered)
+    each_in_row(mut a, from, width) { mut b, i, at =>
+        let v = b.load(x, at)
+        let d = b.float("sub", v, mean)
+        let z = b.float("mul", d, inverse)
+        let k = b.load(gain, i)
+        let r = b.float("mul", z, k)
+        if centered {
+            let c = b.load(bias, i)
+            let shifted = b.float("add", r, c)
+            b.store(out, at, shifted)
+        } else {
+            b.store(out, at, r)
+        }
+    }
+}
+
+priv fn write_norm_back(mut a: Asm, centered: bool) {
+    let (out, normal, g, x, gain) = (a.pointer_arg(0), a.pointer_arg(1), a.pointer_arg(2), a.pointer_arg(3), a.pointer_arg(4))
+    let width = a.int_arg(5)
+    let eps = a.float_arg(6)
+    let row = row_number(mut a)
+    let from = a.mul(row, width)
+    let (mean, inverse) = write_row_stats(mut a, x, from, width, eps, centered)
+    let count = a.make("f", "cvt.rn.f32.u32", width)
+    each_in_row(mut a, from, width) { mut b, _i, at =>
+        let v = b.load(x, at)
+        let d = b.float("sub", v, mean)
+        let z = b.float("mul", d, inverse)
+        b.store(normal, at, z)
+    }
+    let mean_h: str = lit(0.0f32)
+    if centered {
+        let sum = reduce_row(mut a, from, width, "add", 0.0f32) { mut b, at => write_scaled_gradient(mut b, g, gain, at, from) }
+        mean_h = a.float("div", sum, count)
+    }
+    let sum_hz = reduce_row(mut a, from, width, "add", 0.0f32) { mut b, at =>
+        let h = write_scaled_gradient(mut b, g, gain, at, from)
+        let z = b.load(normal, at)
+        b.float("mul", h, z)
+    }
+    let mean_hz = a.float("div", sum_hz, count)
+    each_in_row(mut a, from, width) { mut b, _i, at =>
+        let h = write_scaled_gradient(mut b, g, gain, at, from)
+        let z = b.load(normal, at)
+        let c = b.float("sub", h, mean_h)
+        let zm = b.float("mul", z, mean_hz)
+        let d = b.float("sub", c, zm)
+        let r = b.float("mul", d, inverse)
+        b.accumulate(out, at, r)
+    }
+}
+
+/// `g[at] * gain[place in the row]`.
+priv fn write_scaled_gradient(mut a: Asm, g: str, gain: str, at: str, from: str) -> str {
+    let i = a.sub(at, from)
+    let u = a.load(g, at)
+    let k = a.load(gain, i)
+    a.float("mul", u, k)
+}
+
+priv fn write_cross_entropy(mut a: Asm) {
+    let (out, x, targets) = (a.pointer_arg(0), a.pointer_arg(1), a.pointer_arg(2))
+    let width = a.int_arg(3)
+    let row = row_number(mut a)
+    let from = a.mul(row, width)
+    let target = a.load_int(targets, row)
+    let (top, sum) = write_softmax_sums(mut a, x, from, width)
+    let skipped = a.test("eq", target, "$NO_TARGET")
+    // Stays inside the row even when the loss is thrown away.
+    let safe = a.make("r", "selp.b32", "0, $target, $skipped")
+    let at = a.add(from, safe)
+    let v = a.load(x, at)
+    let l = a.ln(sum)
+    let d = a.float("sub", top, v)
+    let loss = a.float("add", l, d)
+    let r = a.choose(lit(0.0f32), loss, skipped)
+    store_once(mut a, out, row, r)
+}
+
+priv fn write_cross_entropy_back(mut a: Asm) {
+    let (out, x, targets) = (a.pointer_arg(0), a.pointer_arg(1), a.pointer_arg(2))
+    let width = a.int_arg(3)
+    let g = a.pointer_arg(4)
+    let share = a.float_arg(5)
+    let row = row_number(mut a)
+    let from = a.mul(row, width)
+    let target = a.load_int(targets, row)
+    let skipped = a.test("eq", target, "$NO_TARGET")
+    a.stop_if(skipped)
+    let (top, sum) = write_softmax_sums(mut a, x, from, width)
+    let whole = a.load(g, "0")
+    let each = a.float("mul", whole, share)
+    each_in_row(mut a, from, width) { mut b, i, at =>
+        let e = write_shifted_exp(mut b, x, at, top)
+        let p = b.float("div", e, sum)
+        let hit = b.test("eq", i, target)
+        let less = b.float("sub", p, lit(1.0f32))
+        let d = b.choose(less, p, hit)
+        let r = b.float("mul", d, each)
+        b.accumulate(out, at, r)
+    }
+}

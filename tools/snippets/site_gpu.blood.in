@@ -1,0 +1,24 @@
+/// The GPU example of bloodytorch.github.io, after the setup it leaves out. Read by
+/// tools/snippets/check.py --site.
+namespace torch.cuda.examples.site_gpu_snippet
+
+pub fn main() -> u8 fails { torch.cuda.CudaError, torch.ShapeError } {
+    let params = torch.Params.new()
+    let rng = std.rand.seeded(0)
+    let body = torch.nn.RNN.new(mut params, "body", 16, 16, 1, mut rng)
+    let model = torch.models.LanguageModel.new<torch.nn.RNN>(mut params, 5, 16, move body, mut rng)
+    // >>> site:index.html#18
+    provide { torch.cuda.Cu } {
+        let gpu = torch.cuda.Gpu.open(params)?
+        for step in 0..10 {
+            let t = params.graph(.Some(step))
+            let loss = model.loss(mut t, [0, 1, 2, 3], [1, 2, 3, 4], 1)?
+            gpu.train_step(t, loss, torch.optim.AdamOptions { lr: 0.01f32 }, .Some(1.0f32))?
+        }
+        // The trained values stay on the GPU until you ask for them.
+        gpu.download(mut params)?
+        gpu.close()
+    }
+    // <<<
+    0
+}

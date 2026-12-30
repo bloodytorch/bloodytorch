@@ -1,0 +1,209 @@
+namespace torch.io
+
+priv fn sample_params(seed: u64) -> torch.Params {
+    let rng = std.rand.seeded(seed)
+    let p = torch.Params.new()
+    p.add_random("a.weight", [3, 2], 0.5f32, mut rng)
+    p.add_full("a.bias", [2], 0.0f32)
+    p.add("odd \"name\"", torch.Tensor.randn([], 1.0f32, mut rng))
+    p
+}
+
+/// A file with `header` in front of `size` zero bytes.
+priv fn raw_file(header: str, size: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(header.len())
+    out.push_str(header)
+    for _i in 0..size { out.push_byte(0) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Whether `bytes` are refused as expected with the parameters left alone.
+priv fn refused(bytes: [u8], ok: CheckpointError -> bool) -> bool {
+    let p = torch.Params.new()
+    p.add("w", torch.Tensor.full([2], 7.0f32))
+    let result = try load_bytes(mut p, bytes)
+    let unchanged = p.value(0) == torch.Tensor.full([2], 7.0f32)
+    match result {
+        .Ok(_) => false
+        .Err(e) => unchanged && ok(e)
+    }
+}
+
+test "a round trip restores every bit" {
+    let p = sample_params(1)
+    let w = p.data_mut(0)
+    w[0] = -0.0f32
+    w[1] = std.f32.from_bits(1)
+    w[2] = std.f32.from_bits(0x7fc0_1234)
+    let q = sample_params(2)
+    assert to_bytes(q) != to_bytes(p)
+    load_bytes(mut q, to_bytes(p))?
+    assert to_bytes(q) == to_bytes(p)
+}
+
+test "saving and loading go through a file" {
+    provide { std.sys.MemFs } {
+        let p = sample_params(1)
+        save(p, "model.safetensors")?
+        let q = sample_params(2)
+        load(mut q, "model.safetensors")?
+        assert to_bytes(q) == to_bytes(p)
+        assert try {
+            load(mut q, "absent.safetensors")?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+            _ => false
+        }
+    }
+}
+
+test "the bytes follow the safetensors layout" {
+    let p = torch.Params.new()
+    p.add("w", torch.Tensor.full([2], 1.0f32))
+    let bytes = to_bytes(p)
+    let n = std.bytes.load_u64_le(bytes, 0)
+    assert n % 8 == 0
+    let header = std.text.from_utf8_slice(bytes[8..8 + n])?
+    assert header.trim() == "{\"__metadata__\":{\"format\":\"pt\",\"bloodytorch\":\"2\"},\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}"
+    assert bytes[8 + n..bytes.len()].to_vec() == [0, 0, 0x80, 0x3f, 0, 0, 0x80, 0x3f]
+}
+
+/// Parameters with a square linear weight and a table of the same shape, all zeros.
+priv fn square_params() -> torch.Params {
+    let p = torch.Params.new()
+    p.mark_linear(p.add("l.weight", torch.Tensor.zeros([2, 2])))
+    p.add("table", torch.Tensor.zeros([2, 2]))
+    p.mark_linear(p.add("wide.weight", torch.Tensor.zeros([3, 1])))
+    p
+}
+
+/// A file for `square_params` whose values count up from 0, with `wide.weight` as `wide`.
+priv fn square_file(metadata: str, wide: str) -> Vec<u8> {
+    let out = raw_file("{$metadata\"l.weight\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]},\"table\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[16,32]},\"wide.weight\":{\"dtype\":\"F32\",\"shape\":$wide,\"data_offsets\":[32,44]}}", 0)
+    for i in 0..11u64 {
+        let bits = i.to_f32().to_bits()
+        for b in 0..4u32 { out.push(((bits >> (8 * b)) & 255).to_u8()) }
+    }
+    out
+}
+
+test "a file that doesn't say which way round its square matrices are is refused" {
+    let p = square_params()
+    let result = try load_bytes(mut p, square_file("", "[3,1]"))
+    let .Err(.Unmarked { name, how }) = result else { fail CheckpointError.Missing { name: "a refusal" } }
+    assert name == "l.weight"
+    // The message alone is enough to go on.
+    assert how.contains("load_with_layout") && how.contains(".OutputsInputs") && how.contains(".InputsOutputs")
+    assert to_bytes(p) == to_bytes(square_params())
+    // PyTorch's own mark, and this library's.
+    for mark in ["\"format\":\"pt\"", "\"bloodytorch\":\"2\""] {
+        let q = square_params()
+        load_bytes(mut q, square_file("\"__metadata__\":{$mark},", "[3,1]"))?
+        assert q.value(0).data == [0.0f32, 1.0f32, 2.0f32, 3.0f32]
+    }
+    let later = try load_bytes(mut p, square_file("\"__metadata__\":{\"format\":\"pt\",\"bloodytorch\":\"3\"},", "[3,1]"))
+    assert later is .Err(CheckpointError.Unsupported { .. })
+}
+
+test "load_old turns linear weights around, and refuses files that aren't old" {
+    let p = square_params()
+    // An old file kept the wide weight as [inputs, outputs].
+    load_old_bytes(mut p, square_file("", "[1,3]"))?
+    assert p.value(0).data == [0.0f32, 2.0f32, 1.0f32, 3.0f32]
+    assert p.value(1).data == [4.0f32, 5.0f32, 6.0f32, 7.0f32]
+    assert p.value(2).data == [8.0f32, 9.0f32, 10.0f32]
+    // Saved again, it is an ordinary file.
+    let q = square_params()
+    load_bytes(mut q, to_bytes(p))?
+    assert to_bytes(q) == to_bytes(p)
+    for bytes in [to_bytes(p), square_file("\"__metadata__\":{\"format\":\"pt\"},", "[1,3]")] {
+        let result = try load_old_bytes(mut q, bytes)
+        assert result is .Err(CheckpointError.Unsupported { .. })
+        assert to_bytes(q) == to_bytes(p)
+    }
+    assert (try load_old_bytes(mut q, square_file("", "[3,1]"))) is .Err(CheckpointError.Different { .. })
+}
+
+test "a file that doesn't state its layout loads as the caller says" {
+    let p = square_params()
+    load_bytes_with_layout(mut p, square_file("", "[3,1]"), .OutputsInputs)?
+    assert p.value(0).data == [0.0f32, 1.0f32, 2.0f32, 3.0f32]
+    assert p.value(2).data == [8.0f32, 9.0f32, 10.0f32]
+    load_bytes_with_layout(mut p, square_file("", "[1,3]"), .InputsOutputs)?
+    assert p.value(0).data == [0.0f32, 2.0f32, 1.0f32, 3.0f32]
+    // Only linear weights have a layout.
+    assert p.value(1).data == [4.0f32, 5.0f32, 6.0f32, 7.0f32]
+    let before = to_bytes(p)
+    // The shapes of the other weights still have to agree with what the caller says.
+    assert (try load_bytes_with_layout(mut p, square_file("", "[1,3]"), .OutputsInputs)) is .Err(CheckpointError.Different { .. })
+    assert (try load_bytes_with_layout(mut p, square_file("", "[3,1]"), .InputsOutputs)) is .Err(CheckpointError.Different { .. })
+    // A file that states its layout can't be loaded as the other one.
+    for mark in ["\"format\":\"pt\"", "\"bloodytorch\":\"2\""] {
+        assert (try load_bytes_with_layout(mut p, square_file("\"__metadata__\":{$mark},", "[1,3]"), .InputsOutputs)) is .Err(CheckpointError.Unsupported { .. })
+        assert to_bytes(p) == before
+        let q = square_params()
+        load_bytes_with_layout(mut q, square_file("\"__metadata__\":{$mark},", "[3,1]"), .OutputsInputs)?
+        assert q.value(0).data == [0.0f32, 1.0f32, 2.0f32, 3.0f32]
+    }
+}
+
+test "metadata is ignored and any key order is accepted" {
+    let p = torch.Params.new()
+    p.add("w", torch.Tensor.full([2], 7.0f32))
+    load_bytes(mut p, raw_file("{\"__metadata__\":{\"by\":\"x\"},\"w\":{\"data_offsets\":[0,8],\"shape\":[2],\"dtype\":\"F32\"}}", 8))?
+    assert p.value(0) == torch.Tensor.zeros([2])
+}
+
+test "damaged or mismatched files are refused and change nothing" {
+    let good = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}"
+    assert refused([1, 2, 3]) { e => e is .Malformed { .. } }
+    assert refused([255, 255, 255, 255, 255, 255, 255, 255]) { e => e is .Malformed { .. } }
+    assert refused(raw_file("{\"w\":", 8)) { e => e is .Malformed { .. } }
+    assert refused(raw_file(good, 7)) { e => e is .Malformed { .. } }
+    assert refused(raw_file(good, 9)) { e => e is .Malformed { .. } }
+    assert refused(raw_file("{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,4]}}", 4)) { e => e is .Malformed { .. } }
+    assert refused(raw_file("{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[8,0]}}", 0)) { e => e is .Malformed { .. } }
+    assert refused(raw_file("{\"w\":{\"dtype\":\"F32\",\"shape\":[2,1],\"data_offsets\":[0,8]}}", 8)) { e => e is .Different { .. } }
+    assert refused(raw_file("{\"w\":{\"dtype\":\"I32\",\"shape\":[2],\"data_offsets\":[0,8]}}", 8)) { e => e is .Different { .. } }
+    assert refused(raw_file("{\"v\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}", 8)) { e => e == .Unexpected { name: "v" } }
+    assert refused(raw_file("{\"__metadata__\":7}", 0)) { e => e is .Malformed { .. } }
+    // The start of a zip archive, which is what torch.save writes.
+    assert refused([80, 75, 3, 4, 0, 0, 0, 0, 0, 0]) { e => e is .Unsupported { .. } }
+    assert refused(raw_file("{}", 0)) { e => e == .Missing { name: "w" } }
+}
+
+test "a checkpoint saved as bf16 is half the size and loads into f32 or bf16 parameters" {
+    let rng = std.rand.seeded(2)
+    let p = torch.Params.new()
+    let _ = p.add("w", torch.Tensor.randn([4, 32], 1.0f32, mut rng))
+    let _ = p.add("b", torch.Tensor.randn([32], 1.0f32, mut rng))
+    let full = to_bytes(p)
+    let half = to_bytes_as(p, .BF16)
+    // 160 values, and up to 7 spaces after the header.
+    assert half.len() + 2 * 160 <= full.len() + 7
+    let rounded = [torch.from_bf16_bits(torch.bf16_bits(x)) for x in p.value(0).data]
+    let q = torch.Params.new()
+    let _ = q.add("w", torch.Tensor.zeros([4, 32]))
+    let _ = q.add("b", torch.Tensor.zeros([32]))
+    load_bytes(mut q, half)?
+    assert q.value(0).dtype == .F32 && q.value(0).data == rounded
+    let r = q.clone()
+    r.set(0, torch.Tensor.zeros([4, 32]).to_dtype(.BF16, false)?)?
+    load_bytes(mut r, full)?
+    assert r.value(0).dtype == .BF16 && r.value(0).to_f32().data == rounded
+    // A model stored in bf16 saves as bf16 and reads back the same.
+    let again = q.clone()
+    load_bytes(mut again, to_bytes(r))?
+    assert again.value(0).data == rounded && again.value(1).data == p.value(1).data
+}
+
+test "quantized parameters are saved as the values they stand for" {
+    let p = torch.Params.new()
+    let _ = p.add("w", torch.Tensor.full([32, 2], 0.75f32).to_dtype(.Q8_0, true)?)
+    let q = torch.Params.new()
+    let _ = q.add("w", torch.Tensor.zeros([32, 2]))
+    load_bytes(mut q, to_bytes(p))?
+    assert q.value(0).data == p.value(0).to_f32().data
+}

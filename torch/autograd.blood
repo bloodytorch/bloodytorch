@@ -1,0 +1,557 @@
+/// Reverse-mode automatic differentiation on a tape.
+///
+/// A `Tape` records operations in order, and a `Var` is the number of one of its nodes. Inputs
+/// always come before outputs, so `Tape.backward` is one walk from the end. The weights a tape
+/// was made from come first and are borrowed, not copied.
+///
+/// Operations are plain data (`Op`). An ordinary tape computes each value as it is recorded; a
+/// lazy one (`Params.graph`) records only shapes, for another executor such as `torch.cuda`.
+namespace torch
+
+/// A value on a `Tape`. Only meaningful for the tape that made it.
+@derive(Copy, Eq, Show)
+pub struct Var { pub id: u64 }
+
+/// How a node was computed from earlier nodes, named by their ids.
+pub enum Op {
+    Leaf
+    /// A leaf that an earlier graph computed: entry `slot` of a `Cache`.
+    Held { slot: u64 }
+    Add { a: u64, b: u64 }
+    Sub { a: u64, b: u64 }
+    Mul { a: u64, b: u64 }
+    Scale { a: u64, by: f32 }
+    Matmul { a: u64, b: u64 }
+    /// `a` times the transpose of the 2-D `b`.
+    MatmulT { a: u64, b: u64 }
+    Transpose { a: u64, d0: u64, d1: u64 }
+    Reshape { a: u64 }
+    Slice { a: u64, dim: u64, start: u64 }
+    Concat { parts: Vec<u64>, dim: u64 }
+    Sum { a: u64 }
+    Activate { a: u64, kind: Activation }
+    Softmax { a: u64 }
+    CausalMask { a: u64 }
+    Mask { a: u64, keep: Vec<bool> }
+    TopK { a: u64, k: u64 }
+    LayerNorm { a: u64, gain: u64, bias: u64, eps: f32 }
+    RmsNorm { a: u64, gain: u64, eps: f32 }
+    Rotary { a: u64, start: u64, base: f32 }
+    RepeatHeads { a: u64, times: u64 }
+    Dropout { a: u64, rate: f32, seed: u32 }
+    /// `padding`, if given, is an id whose row gets no gradient.
+    Embedding { table: u64, ids: Vec<u64>, padding: Option<u64> }
+    Scatter { a: u64, ids: Vec<u64> }
+    CrossEntropy { logits: u64, targets: Vec<u64>, skip: Option<u64>, counted: u64 }
+}
+
+/// Nodes `from..to` of a lazy tape, which only count if `share`, never negative, isn't all 0. An
+/// ordinary tape wouldn't have recorded them otherwise.
+@derive(Copy)
+pub struct Gate { pub share: Var, pub from: u64, pub to: u64 }
+
+pub struct Tape {
+    priv params: Option<view Params>
+    /// Number of parameters; node `base + i` is `values[i]`.
+    priv base: u64
+    priv values: Vec<Tensor>
+    priv ops: Vec<Op>
+    /// By node id, parameters included; empty until `backward`. A node that the loss doesn't
+    /// depend on has an empty gradient.
+    priv grads: Vec<Vec<f32>>
+    priv lazy: bool
+    /// Whether dropout is on, and where its seeds come from.
+    priv training: bool
+    priv noise: std.rand.Rng
+    priv penalties: Vec<Var>
+    priv gates: Vec<Gate>
+}
+
+pub fn Tape.new() -> Tape { Tape { params: .None, base: 0, values: [], ops: [], grads: [], lazy: false, training: false, noise: std.rand.seeded(0), penalties: [], gates: [] } }
+
+/// A tape whose first nodes are the parameters of `p`, for computing outputs.
+pub fn Params.tape(p: Params) -> Tape { Tape { params: .Some(p), base: p.values.len(), values: [], ops: [], grads: [], lazy: false, training: false, noise: std.rand.seeded(0), penalties: [], gates: [] } }
+
+/// Like `Params.tape`, with dropout on; the same `seed` drops the same values.
+pub fn Params.training_tape(p: Params, seed: u64) -> Tape {
+    let t = p.tape()
+    t.training = true
+    t.noise = std.rand.seeded(seed)
+    t
+}
+
+/// A lazy tape: operations check and record shapes but compute nothing. `seed` turns dropout on.
+pub fn Params.graph(p: Params, seed: Option<u64>) -> Tape {
+    let t = p.tape()
+    t.lazy = true
+    if seed is .Some(n) {
+        t.training = true
+        t.noise = std.rand.seeded(n)
+    }
+    t
+}
+
+pub fn Tape.is_lazy(t: Tape) -> bool { t.lazy }
+
+/// Whether dropout is on.
+pub fn Tape.is_training(t: Tape) -> bool { t.training }
+
+/// Number of parameters, which are the nodes before every recorded one.
+pub fn Tape.param_count(t: Tape) -> u64 { t.base }
+
+/// The recorded operations; entry `i` computed node `param_count() + i`.
+pub fn Tape.ops(t: Tape) -> [Op] { t.ops.view_of() }
+
+/// Adds an input.
+pub fn Tape.leaf(mut t: Tape, move value: Tensor) -> Var { t.append(move value, .Leaf) }
+
+/// A leaf holding entry `slot` of a cache.
+priv fn hold(mut t: Tape, slot: u64, move value: Tensor) -> Var { t.append(move value, .Held(slot)) }
+
+/// Node `id`, whether a parameter or a recorded value.
+priv fn node(params: Option<view Params>, values: [Tensor], id: u64) -> view Tensor {
+    if params is .Some(p) {
+        if id < p.values.len() { return p.values[id] }
+        return values[id - p.values.len()]
+    }
+    values[id]
+}
+
+/// The value of `v`. On a lazy tape, `data` is empty except for leaves and parameters.
+pub fn Tape.value(t: Tape, v: Var) -> view Tensor { node(t.params, t.values, v.id) }
+
+pub fn Tape.shape(t: Tape, v: Var) -> [u64] { node(t.params, t.values, v.id).shape.view_of() }
+
+/// The gradient of the last `backward` loss with respect to `v`, which is empty if the loss doesn't
+/// depend on `v`. Call `backward` first.
+pub fn Tape.grad(t: Tape, v: Var) -> [f32] requires v.id < t.grads.len() { t.grads[v.id].view_of() }
+
+/// The gradient of every parameter, giving up the tape so the parameters can be changed. It is
+/// empty for those that the loss doesn't depend on, where PyTorch has `None`.
+pub fn Tape.into_param_grads(move t: Tape) -> Vec<Vec<f32>> {
+    let grads = std.mem.take(mut t.grads)
+    grads.truncate(t.base)
+    grads
+}
+
+/// The id that the next recorded node will get.
+pub fn Tape.next_node(t: Tape) -> u64 { t.base + t.values.len() }
+
+/// Notes that the nodes recorded since `from` only count if `share`, never negative, isn't all 0,
+/// so that parameters used only there can go without a gradient. For lazy tapes, which record
+/// everything because they can't see the values yet.
+pub fn Tape.add_gate(mut t: Tape, share: Var, from: u64) { t.gates.push(Gate { share, from, to: t.next_node() }) }
+
+pub fn Tape.gates(t: Tape) -> [Gate] { t.gates.view_of() }
+
+/// For each node, parameters included, whether `loss` depends on it when gate `i` is open only if
+/// `open[i]` is true. These are the nodes that get a gradient.
+pub fn Tape.reached(t: Tape, loss: Var, open: [bool]) -> Vec<bool> requires open.len() == t.gates.len() {
+    let shut = Vec.filled<bool>(t.next_node(), false)
+    for i in 0..open.len() {
+        if !open[i] { for id in t.gates[i].from..t.gates[i].to { shut[id] = true } }
+    }
+    let out = Vec.filled<bool>(t.next_node(), false)
+    out[loss.id] = true
+    for back in t.base..loss.id + 1 {
+        let id = loss.id - (back - t.base)
+        if out[id] {
+            for (input, _how) in t.ops[id - t.base].inputs() { if !shut[input] { out[input] = true } }
+        }
+    }
+    out
+}
+
+/// Adds `v`, a scalar, to what `with_penalties` includes.
+pub fn Tape.add_penalty(mut t: Tape, v: Var) { t.penalties.push(v) }
+
+/// `loss` plus every scalar that layers passed to `add_penalty`.
+pub fn Tape.with_penalties(mut t: Tape, loss: Var) -> Var fails { ShapeError } {
+    let total = loss
+    for i in 0..t.penalties.len() { total = t.add(total, t.penalties[i])? }
+    total
+}
+
+priv fn Tape.append(mut t: Tape, move value: Tensor, move op: Op) -> Var {
+    let id = t.base + t.values.len()
+    t.values.push(move value)
+    t.ops.push(move op)
+    Var { id }
+}
+
+/// Records `op` with an output of `shape`, computing it unless the tape is lazy.
+priv fn Tape.record(mut t: Tape, move shape: Vec<u64>, move op: Op) -> Var {
+    let readable = decode_inputs(mut t, move op)
+    let data = if t.lazy { [] } else { compute(readable, shape, t.params, t.values) }
+    t.append(Tensor { shape, data }, move readable)
+}
+
+/// `Tape.record`, `Tape.mismatch` and `Tape.invalid` for the package's other files.
+priv fn record_op(mut t: Tape, move shape: Vec<u64>, move op: Op) -> Var { t.record(move shape, move op) }
+
+priv fn mismatch_of(t: Tape, op: str, a: Var, b: Var) -> ShapeError { t.mismatch(op, a, b) }
+
+priv fn invalid_of(t: Tape, op: str, a: Var) -> ShapeError { t.invalid(op, a) }
+
+priv fn Tape.mismatch(t: Tape, op: str, a: Var, b: Var) -> ShapeError {
+    ShapeError.Mismatch { op: op.clone(), left: t.shape(a).to_vec(), right: t.shape(b).to_vec() }
+}
+
+priv fn Tape.invalid(t: Tape, op: str, a: Var) -> ShapeError { ShapeError.Invalid { op: op.clone(), shape: t.shape(a).to_vec() } }
+
+/// Whether `b` equals `a` or its trailing dimensions, so it can repeat along `a`. Not if it is empty.
+priv fn is_suffix(a: [u64], b: [u64]) -> bool {
+    if b.len() > a.len() { return false }
+    let skip = a.len() - b.len()
+    for i in 0..b.len() {
+        if a[skip + i] != b[i] { return false }
+    }
+    numel(b) > 0
+}
+
+/// `a + b`. The shapes are broadcast as in PyTorch: lined up at their last dimensions, those of size 1
+/// or missing repeat to match the other's.
+pub fn Tape.add(mut t: Tape, a: Var, b: Var) -> Var fails { ShapeError } {
+    // The one that repeats has to come second.
+    if !is_suffix(t.shape(a), t.shape(b)) && is_suffix(t.shape(b), t.shape(a)) { return t.record(t.shape(b).to_vec(), .Add { a: b.id, b: a.id }) }
+    let (x, y) = broadcast(mut t, "add", a, b)?
+    t.record(t.shape(x).to_vec(), .Add { a: x.id, b: y.id })
+}
+
+/// `a - b`, with shapes broadcast as in `add`.
+pub fn Tape.sub(mut t: Tape, a: Var, b: Var) -> Var fails { ShapeError } {
+    let (x, y) = broadcast(mut t, "sub", a, b)?
+    t.record(t.shape(x).to_vec(), .Sub { a: x.id, b: y.id })
+}
+
+/// The elementwise product `a * b`, with shapes broadcast as in `add`.
+pub fn Tape.mul(mut t: Tape, a: Var, b: Var) -> Var fails { ShapeError } {
+    if !is_suffix(t.shape(a), t.shape(b)) && is_suffix(t.shape(b), t.shape(a)) { return t.record(t.shape(b).to_vec(), .Mul { a: b.id, b: a.id }) }
+    let (x, y) = broadcast(mut t, "mul", a, b)?
+    t.record(t.shape(x).to_vec(), .Mul { a: x.id, b: y.id })
+}
+
+pub fn Tape.scale(mut t: Tape, a: Var, by: f32) -> Var { t.record(t.shape(a).to_vec(), .Scale { a: a.id, by }) }
+
+/// One matmul as `batches` products of `m x k` by `k x n`.
+@derive(Copy)
+pub struct MatDims { pub batches: u64, pub m: u64, pub k: u64, pub n: u64 }
+
+/// `None` when the shapes don't fit. A 2-D `b` is shared by every leading dimension of `a`.
+pub fn mat_dims(a: [u64], b: [u64]) -> Option<MatDims> {
+    let ra = a.len()
+    let rb = b.len()
+    if ra < 2 || rb < 2 || a[ra - 1] != b[rb - 2] { return .None }
+    let k = a[ra - 1]
+    let n = b[rb - 1]
+    if rb == 2 { return .Some(MatDims { batches: 1, m: numel(a[0..ra - 1]), k, n }) }
+    if ra != rb { return .None }
+    for i in 0..ra - 2 {
+        if a[i] != b[i] { return .None }
+    }
+    .Some(MatDims { batches: numel(a[0..ra - 2]), m: a[ra - 2], k, n })
+}
+
+/// `shape` with its last dimension replaced.
+priv fn with_last(shape: [u64], n: u64) -> Vec<u64> requires shape.len() > 0 {
+    let out = shape.to_vec()
+    out[shape.len() - 1] = n
+    out
+}
+
+/// Matrix product over the last two dimensions, as `torch.matmul`: a 1-D `a` counts as one row and a
+/// 1-D `b` as one column, which the result then lacks, and the dimensions before the last two are
+/// broadcast as in `add`.
+pub fn Tape.matmul(mut t: Tape, a: Var, b: Var) -> Var fails { ShapeError } {
+    if mat_dims(t.shape(a), t.shape(b)) is .Some(d) { return t.record(with_last(t.shape(a), d.n), .Matmul { a: a.id, b: b.id }) }
+    broadcast_matmul(mut t, a, b)?
+}
+
+/// `a` times the transpose of the 2-D `b`, as when an embedding table doubles as the output layer.
+/// A 1-D `a` counts as one row, which the result then lacks.
+pub fn Tape.matmul_transposed(mut t: Tape, a: Var, b: Var) -> Var fails { ShapeError } {
+    let rank = t.shape(a).len()
+    if rank < 1 || t.shape(b).len() != 2 || t.shape(a)[rank - 1] != t.shape(b)[1] { fail t.mismatch("matmul_transposed", a, b) }
+    if rank == 1 {
+        let row = t.reshape(a, [1, -1])?
+        let y = t.matmul_transposed(row, b)?
+        return t.reshape(y, [-1])?
+    }
+    if t.shape(b)[1] == 0 {
+        let columns = t.transpose(b, 0, 1)?
+        return t.matmul(a, columns)?
+    }
+    t.record(with_last(t.shape(a), t.shape(b)[0]), .MatmulT { a: a.id, b: b.id })
+}
+
+/// Copies `src` to a new buffer with dimensions `d0 < d1` of `shape` swapped.
+priv fn swap_dims(shape: [u64], src: [f32], d0: u64, d1: u64) -> Vec<f32> {
+    let outer = numel(shape[0..d0])
+    let rows = shape[d0]
+    let mid = numel(shape[d0 + 1..d1])
+    let cols = shape[d1]
+    let inner = numel(shape[d1 + 1..shape.len()])
+    let out = Vec.filled<f32>(src.len(), 0.0f32)
+    let w: u64 = 0
+    for o in 0..outer {
+        for c in 0..cols {
+            for m in 0..mid {
+                for r in 0..rows {
+                    let at = (((o * rows + r) * mid + m) * cols + c) * inner
+                    if inner == 1 { out[w] = src[at] } else { std.slice.copy_from(mut out[w..w + inner], src[at..at + inner]) }
+                    w += inner
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Swaps two dimensions. Negative ones count from the end.
+pub fn Tape.transpose(mut t: Tape, a: Var, x: i64, y: i64) -> Var fails { ShapeError } {
+    // A scalar can be transposed too, as if it had one dimension.
+    let rank = std.num.max(t.shape(a).len(), 1)
+    let .Some(i) = dim_at(rank, x) else { fail t.invalid("transpose", a) }
+    let .Some(j) = dim_at(rank, y) else { fail t.invalid("transpose", a) }
+    if i == j { return a }
+    let shape = t.shape(a).to_vec()
+    let d0 = std.num.min(i, j)
+    let d1 = std.num.max(i, j)
+    let rows = shape[d0]
+    shape[d0] = shape[d1]
+    shape[d1] = rows
+    t.record(move shape, .Transpose { a: a.id, d0, d1 })
+}
+
+/// The same elements in the same order under a new shape. One size may be -1, for whatever makes the
+/// count fit.
+pub fn Tape.reshape(mut t: Tape, a: Var, shape: [i64]) -> Var fails { ShapeError } {
+    let .Some(sizes) = fit_shape(numel(t.shape(a)), shape) else {
+        fail ShapeError.Mismatch { op: "reshape", left: t.shape(a).to_vec(), right: [if d < 0 { 0u64 } else { d.to_u64() } for d in shape] }
+    }
+    t.record(move sizes, .Reshape { a: a.id })
+}
+
+/// The `len` entries of dimension `dim` that begin at `start`. A negative `dim` or `start` counts from
+/// the end.
+pub fn Tape.narrow(mut t: Tape, a: Var, dim: i64, start: i64, len: u64) -> Var fails { ShapeError } {
+    let shape = t.shape(a).to_vec()
+    let .Some(d) = dim_at(shape.len(), dim) else { fail t.invalid("narrow", a) }
+    let full = shape[d].to_i64()
+    if start < -full || start > full { fail t.invalid("narrow", a) }
+    let from = (if start < 0 { start + full } else { start }).to_u64()
+    if len > shape[d] - from { fail t.invalid("narrow", a) }
+    shape[d] = len
+    t.record(move shape, .Slice { a: a.id, dim: d, start: from })
+}
+
+/// Joins tensors along `dim`, which counts from the end if negative; every other dimension must match.
+/// Parts of shape `[0]` are left out, whatever the shape of the others.
+pub fn Tape.cat(mut t: Tape, parts: [Var], dim: i64 = 0) -> Var fails { ShapeError } {
+    if parts.len() == 0 { fail ShapeError.Invalid { op: "cat", shape: [] } }
+    let kept: Vec<Var> = []
+    for p in parts { if !(t.shape(p).len() == 1 && t.shape(p)[0] == 0) { kept.push(p) } }
+    if kept.is_empty() { return parts[0] }
+    let first = kept[0]
+    let shape = t.shape(first).to_vec()
+    let .Some(along) = dim_at(shape.len(), dim) else { fail t.invalid("cat", first) }
+    let total: u64 = 0
+    for p in kept {
+        if t.shape(p).len() != shape.len() { fail t.mismatch("cat", first, p) }
+        for d in 0..shape.len() {
+            if d != along && t.shape(p)[d] != shape[d] { fail t.mismatch("cat", first, p) }
+        }
+        total += t.shape(p)[along]
+    }
+    shape[along] = total
+    let ids = [p.id for p in kept]
+    t.record(move shape, .Concat { parts: ids, dim: along })
+}
+
+/// The sum of every element, as a scalar.
+pub fn Tape.sum(mut t: Tape, a: Var) -> Var { t.record([], .Sum { a: a.id }) }
+
+/// The mean of every element, as a scalar.
+pub fn Tape.mean(mut t: Tape, a: Var) -> Var {
+    let n = numel(t.shape(a)).to_f32()
+    let total = t.sum(a)
+    t.scale(total, 1.0f32 / n)
+}
+
+/// Applies `kind` to every element.
+pub fn Tape.activate(mut t: Tape, a: Var, kind: Activation) -> Var { t.record(t.shape(a).to_vec(), .Activate { a: a.id, kind }) }
+
+pub fn Tape.tanh(mut t: Tape, a: Var) -> Var { t.activate(a, .Tanh) }
+
+pub fn Tape.sigmoid(mut t: Tape, a: Var) -> Var { t.activate(a, .Sigmoid) }
+
+pub fn Tape.relu(mut t: Tape, a: Var) -> Var { t.activate(a, .Relu) }
+
+/// The last dimension of `a`, or 0 for a scalar.
+pub fn last_dim(shape: [u64]) -> u64 { if shape.len() == 0 { 0 } else { shape[shape.len() - 1] } }
+
+/// Softmax over dimension `dim`, the last one unless given; negative ones count from the end. A row
+/// that holds NaN or infinity, or nothing but minus infinity, becomes all NaN.
+pub fn Tape.softmax(mut t: Tape, a: Var, dim: i64 = -1) -> Var fails { ShapeError } {
+    let shape = t.shape(a).to_vec()
+    let .Some(d) = dim_at(std.num.max(shape.len(), 1), dim) else { fail t.invalid("softmax", a) }
+    if numel(shape) == 0 { return a }
+    if shape.is_empty() {
+        let one = t.reshape(a, [1])?
+        let soft = t.softmax(one)?
+        return t.reshape(soft, [])?
+    }
+    if d + 1 == shape.len() { return t.record(move shape, .Softmax { a: a.id }) }
+    let last = t.transpose(a, d.to_i64(), -1)?
+    let soft = t.softmax(last)?
+    t.transpose(soft, d.to_i64(), -1)?
+}
+
+/// Hides later positions from attention scores `[.., queries, keys]` by setting them to minus
+/// infinity. The queries are the last of the keys, so extra keys come from earlier steps.
+pub fn Tape.causal_mask(mut t: Tape, a: Var) -> Var fails { ShapeError } {
+    let shape = t.shape(a)
+    let rank = shape.len()
+    if rank < 2 || shape[rank - 1] == 0 || shape[rank - 1] < shape[rank - 2] { fail t.invalid("causal_mask", a) }
+    t.record(shape.to_vec(), .CausalMask { a: a.id })
+}
+
+/// Sets entries whose `keep` is false to minus infinity, so a following `softmax` gives them zero
+/// weight, or NaN if it leaves none in a row. `keep` has one entry per element of `a`.
+pub fn Tape.mask(mut t: Tape, a: Var, move keep: Vec<bool>) -> Var fails { ShapeError } {
+    if keep.len() != numel(t.shape(a)) { fail ShapeError.Mismatch { op: "mask", left: t.shape(a).to_vec(), right: [keep.len()] } }
+    t.record(t.shape(a).to_vec(), .Mask { a: a.id, keep })
+}
+
+/// Keeps the `k` largest entries of the last dimension, the earlier of equal ones, and sets the
+/// rest to minus infinity.
+pub fn Tape.top_k(mut t: Tape, a: Var, k: u64) -> Var fails { ShapeError } {
+    if k == 0 || k > last_dim(t.shape(a)) { fail t.invalid("top_k", a) }
+    t.record(t.shape(a).to_vec(), .TopK { a: a.id, k })
+}
+
+/// The last dimensions of `a`, those that `gain` has, as one. Fails if the two differ, or `gain`
+/// is a scalar.
+priv fn flat_rows(mut t: Tape, op: str, a: Var, gain: Var) -> Var fails { ShapeError } {
+    let (from, dims) = (t.shape(a).len(), t.shape(gain).len())
+    if dims == 0 || dims > from { fail t.mismatch(op, a, gain) }
+    for i in 0..dims {
+        if t.shape(a)[from - dims + i] != t.shape(gain)[i] { fail t.mismatch(op, a, gain) }
+    }
+    if dims == 1 { return a }
+    let width = numel(t.shape(gain))
+    let rows = numel(t.shape(a)[0..from - dims])
+    t.reshape(a, [rows.to_i64(), width.to_i64()])?
+}
+
+/// Normalizes to mean 0 and variance 1, then applies `gain` and `bias`. This is over the last
+/// dimensions, as many as `gain` and `bias` have, whose shape must be the same.
+pub fn Tape.layer_norm(mut t: Tape, a: Var, gain: Var, bias: Var, eps: f32 = 0.00001f32) -> Var fails { ShapeError } {
+    let rows = flat_rows(mut t, "layer_norm", a, gain)?
+    let _ = flat_rows(mut t, "layer_norm", a, bias)?
+    if t.shape(gain).len() != t.shape(bias).len() { fail t.mismatch("layer_norm", gain, bias) }
+    if numel(t.shape(gain)) == 0 { return a }
+    if t.shape(gain).len() == 1 { return t.record(t.shape(a).to_vec(), .LayerNorm { a: a.id, gain: gain.id, bias: bias.id, eps }) }
+    let g = t.reshape(gain, [-1])?
+    let b = t.reshape(bias, [-1])?
+    let y = t.layer_norm(rows, g, b, eps)?
+    let shape = [d.to_i64() for d in t.shape(a)]
+    t.reshape(y, shape)?
+}
+
+/// Divides by the root mean square, then applies `gain`, over as many of the last dimensions as `gain`
+/// has.
+pub fn Tape.rms_norm(mut t: Tape, a: Var, gain: Var, eps: f32 = 0.00000011920929f32) -> Var fails { ShapeError } {
+    let rows = flat_rows(mut t, "rms_norm", a, gain)?
+    if numel(t.shape(gain)) == 0 { return a }
+    if t.shape(gain).len() == 1 { return t.record(t.shape(a).to_vec(), .RmsNorm { a: a.id, gain: gain.id, eps }) }
+    let g = t.reshape(gain, [-1])?
+    let y = t.rms_norm(rows, g, eps)?
+    let shape = [d.to_i64() for d in t.shape(a)]
+    t.reshape(y, shape)?
+}
+
+/// Rotary position encoding of `[.., time, width]`, `width` even, for positions from `start`. Pair
+/// `i` of a vector is its entries `i` and `width / 2 + i`, as in Hugging Face models.
+pub fn Tape.rotary(mut t: Tape, a: Var, start: u64, base: f32) -> Var fails { ShapeError } {
+    let width = last_dim(t.shape(a))
+    if t.shape(a).len() < 2 || width == 0 || width % 2 != 0 { fail t.invalid("rotary", a) }
+    t.record(t.shape(a).to_vec(), .Rotary { a: a.id, start, base })
+}
+
+/// Repeats each entry of dimension 1 of a 4-D tensor `times` times in a row.
+pub fn Tape.repeat_heads(mut t: Tape, a: Var, times: u64) -> Var fails { ShapeError } {
+    if times == 1 { return a }
+    let shape = t.shape(a).to_vec()
+    if shape.len() != 4 || times == 0 { fail t.invalid("repeat_heads", a) }
+    shape[1] *= times
+    t.record(move shape, .RepeatHeads { a: a.id, times })
+}
+
+/// On a training tape, zeroes each element with probability `rate` and scales the rest up to keep
+/// the expected value. Otherwise returns `a`.
+pub fn Tape.dropout(mut t: Tape, a: Var, rate: f32 = 0.5f32) -> Var fails { ShapeError } {
+    if !(rate >= 0.0f32 && rate <= 1.0f32) { fail t.invalid("dropout rate", a) }
+    if rate == 0.0f32 || !t.training { return a }
+    // Nothing is left to scale up.
+    if rate == 1.0f32 { return t.scale(a, 0.0f32) }
+    let seed = (t.noise.next() >> 32).to_u32()
+    t.record(t.shape(a).to_vec(), .Dropout { a: a.id, rate, seed })
+}
+
+/// Whether dropout keeps element `i`. Depends on nothing else, so every executor agrees.
+@overflow(wrap)
+priv fn dropout_keeps(seed: u32, i: u64, cut: u32) -> bool {
+    let h = (i.to_u32() * 0x9e37_79b1u32) ^ seed
+    h = (h ^ (h >> 16)) * 0x85eb_ca6bu32
+    h = (h ^ (h >> 13)) * 0xc2b2_ae35u32
+    (h ^ (h >> 16)) >= cut
+}
+
+/// The hash value below which an element is dropped.
+pub fn dropout_cut(rate: f32) -> u32 { (rate.to_f64() * 4294967296.0).to_u32() }
+
+/// Row `ids[i]` of a 2-D `table` for each `i`, as `[ids.len(), width]`. The row of `padding_idx`
+/// gets no gradient, as in PyTorch's `F.embedding`; it must be one of the table's rows.
+pub fn Tape.embedding(mut t: Tape, table: Var, ids: [u64], padding_idx: Option<u64> = .None) -> Var fails { ShapeError } {
+    if t.shape(table).len() != 2 { fail t.invalid("embedding", table) }
+    let rows = t.shape(table)[0]
+    let width = t.shape(table)[1]
+    for id in ids {
+        if id >= rows { fail ShapeError.Mismatch { op: "embedding", left: [rows, width], right: [id] } }
+    }
+    if padding_idx is .Some(pad) && pad >= rows { fail ShapeError.Mismatch { op: "embedding padding_idx", left: [rows, width], right: [pad] } }
+    t.record([ids.len(), width], .Embedding { table: table.id, ids: ids.to_vec(), padding: padding_idx })
+}
+
+/// The reverse of `embedding`: `rows` rows of zeros, with row `i` of the 2-D `a` added to row
+/// `ids[i]`.
+pub fn Tape.scatter(mut t: Tape, a: Var, ids: [u64], rows: u64) -> Var fails { ShapeError } {
+    if t.shape(a).len() != 2 || t.shape(a)[0] != ids.len() { fail t.invalid("scatter", a) }
+    for id in ids {
+        if id >= rows { fail ShapeError.Mismatch { op: "scatter", left: [rows], right: [id] } }
+    }
+    t.record([rows, t.shape(a)[1]], .Scatter { a: a.id, ids: ids.to_vec() })
+}
+
+/// Computes the gradient of the one-element `loss` for every node it depends on, replacing any
+/// earlier gradients. Not for lazy tapes, nor for parameters stored as anything but `F32`.
+pub fn Tape.backward(mut t: Tape, loss: Var) fails { ShapeError } {
+    if t.lazy || t.value(loss).data.len() != 1 { fail t.invalid("backward", loss) }
+    if t.params is .Some(p) {
+        if p.first_stored() is .Some(i) { fail ShapeError.Stored { op: "backward through ${p.name(i)}", dtype: p.value(i).dtype } }
+    }
+    let reached = t.reached(loss, [true for _g in t.gates])
+    let grads: Vec<Vec<f32>> = []
+    for id in 0..reached.len() { grads.push(if reached[id] { Vec.filled<f32>(node(t.params, t.values, id).data.len(), 0.0f32) } else { [] }) }
+    grads[loss.id][0] = 1.0f32
+    for back in t.base..loss.id + 1 {
+        let id = loss.id - (back - t.base)
+        if !reached[id] { continue }
+        // Inputs always have smaller ids, so lending this gradient out can't hide one of theirs.
+        let g = std.mem.take(mut grads[id])
+        backward_node(t.ops[id - t.base], id, g, t.params, t.values, mut grads)
+        grads[id] = move g
+    }
+    t.grads = move grads
+}

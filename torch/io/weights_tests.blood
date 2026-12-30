@@ -1,0 +1,92 @@
+namespace torch.io
+
+test "half and double precision convert to f32" {
+    assert to_floats([0x00, 0x3c, 0x00, 0xc0, 0xff, 0x7b, 0x01, 0x00], "F16") == [1.0f32, -2.0f32, 65504.0f32, 0.000000059604645f32]
+    assert to_floats([0x80, 0x3f, 0x40, 0xc0], "BF16") == [1.0f32, -3.0f32]
+    assert to_floats([0, 0, 0, 0, 0, 0, 0xf8, 0x3f], "F64") == [1.5f32]
+}
+
+test "tensors are read from several files" {
+    provide { std.sys.MemFs } {
+        let a = torch.Params.new()
+        a.add_full("x", [2], 1.5f32)
+        save(a, "a.safetensors")?
+        let b = torch.Params.new()
+        b.add_full("y", [1], 3.0f32)
+        save(b, "b.safetensors")?
+        let w = WeightFiles.open(["a.safetensors", "b.safetensors"])?
+        assert w.tensors().len() == 2 && w.contains("x") && !w.contains("z")
+        assert w.read("x")?.data == [1.5f32, 1.5f32]
+        assert w.read("y")?.data == [3.0f32]
+        // The same name twice would be ambiguous.
+        let twice: Option<WeightFiles> = try WeightFiles.open(["a.safetensors", "a.safetensors"])
+        assert twice.is_none()
+    }
+}
+
+priv fn hex_digit(b: u8) -> u8 { if b >= 'a' { b - 'a' + 10 } else { b - '0' } }
+
+priv fn from_hex(text: str) -> Vec<u8> { [16 * hex_digit(text.byte(2 * i)) + hex_digit(text.byte(2 * i + 1)) for i in 0..text.len() / 2] }
+
+priv fn archive(from: [(str, str)], name: str) -> Vec<u8> {
+    for a in from {
+        if a.0 == name { return from_hex(a.1) }
+    }
+    []
+}
+
+/// Every tensor in the file, as text, or `"refused"`.
+priv fn contents(bytes: [u8]) -> str needs { std.sys.Fs } fails { std.sys.IoError, CheckpointError } {
+    std.sys.Fs.write("a.pt", bytes.to_vec())?
+    try {
+        let w = WeightFiles.open(["a.pt"])?
+        let out = ""
+        for t in w.tensors() {
+            out.push("${t.name} ${t.dtype} ${t.shape}")
+            if dtype_size(t.dtype) > 0 { out.push(" ${w.read(t.name)?.data}") }
+            out.push(";")
+        }
+        out
+    } catch {
+        CheckpointError.Malformed { .. } => "refused"
+        CheckpointError.Unsupported { .. } => "refused"
+        _ => ?
+    }
+}
+
+test "files of torch.save hold the tensors that PyTorch put there" {
+    provide { std.sys.MemFs } {
+        let layer = "weight F32 [2, 3] [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];bias F32 [2] [7.0, 8.0];"
+        let six = "[2, 3] [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]"
+        let want: [(str, str); 7] = [("a state_dict", layer.clone()), ("a dict of parameters", layer), ("nested dicts", "model.weight F32 $six;ema.weight F16 $six;"), ("other types", "f16 F16 $six;bf16 BF16 $six;f64 F64 $six;i64 I64 [3];bool BOOL [1];"), ("a part of a storage", "all F32 $six;row F32 [3] [4.0, 5.0, 6.0];"), ("nothing", ""), ("no elements", "none F32 [0, 3] [];")]
+        for w in want { assert contents(archive(good_archives(), w.0))? == w.1 }
+    }
+}
+
+test "files of torch.save with anything but tensors in them are refused" {
+    provide { std.sys.MemFs } {
+        let accepted: Vec<str> = []
+        for b in bad_archives() { if contents(from_hex(b.1))? != "refused" { accepted.push(b.0.clone()) } }
+        assert accepted.is_empty()
+    }
+}
+
+test "a damaged file of torch.save is refused, or gives what the whole one gives" {
+    provide { std.sys.MemFs } {
+        let whole = archive(good_archives(), "a state_dict")
+        let want = contents(whole)?
+        let refusals: u64 = 0
+        for at in 0..whole.len() {
+            for flip in [1u8, 0x80u8, 0xffu8] {
+                let b = whole.clone()
+                b[at] ^= flip
+                let got = contents(b)?
+                // Some bytes, such as padding and dates, mean nothing.
+                assert got == want || got == "refused"
+                if got == "refused" { refusals += 1 }
+            }
+        }
+        assert refusals > whole.len()
+        for n in 0..whole.len() { assert contents(whole[0..n])? == "refused" }
+    }
+}

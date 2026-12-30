@@ -1,0 +1,113 @@
+/// A model's trainable tensors.
+namespace torch
+
+/// Every trainable tensor of a model, each with a unique name, in the order they were added.
+pub struct Params {
+    priv names: Vec<str>
+    priv values: Vec<Tensor>
+    /// Whether new parameters are left without values, for a file to fill in.
+    priv blank: bool
+    /// Those marked with `mark_linear`.
+    priv linear: Vec<bool>
+    priv former: Vec<Former>
+}
+
+/// How files from before the recurrent networks had PyTorch's names and order hold a parameter.
+@derive(Eq, Show)
+pub enum Former {
+    /// As now.
+    Same
+    /// Called `name`. Split into equal parts along its first dimension, part `i` of the parameter is
+    /// part `parts[i]` there.
+    Renamed { name: str, parts: Vec<u64> }
+    /// Not at all: the network had no such parameter, which is the same as zeros.
+    Absent
+}
+
+pub fn Params.new() -> Params { Params { names: [], values: [], blank: false, linear: [], former: [] } }
+
+/// Parameters that get their shapes from the layers added but no values, which saves the time and
+/// memory of random ones that a file will replace. Give each one a value with `set` before use.
+pub fn Params.blank() -> Params { Params { names: [], values: [], blank: true, linear: [], former: [] } }
+
+priv fn has_name(names: [str], name: str) -> bool {
+    for n in names {
+        if n == name { return true }
+    }
+    false
+}
+
+/// The `Var` of the new parameter, valid on every tape made from `p`.
+pub fn Params.add(mut p: Params, name: str, move value: Tensor) -> Var requires !has_name(p.names, name) {
+    p.names.push(name.clone())
+    p.values.push(move value)
+    p.linear.push(false)
+    p.former.push(.Same)
+    Var { id: p.values.len() - 1 }
+}
+
+/// Adds normally distributed values with standard deviation `std_dev`.
+pub fn Params.add_random(mut p: Params, name: str, shape: [u64], std_dev: f32, mut rng: std.rand.Rng) -> Var {
+    let value = if p.blank { Tensor { shape: shape.to_vec(), data: [] } } else { Tensor.randn(shape, std_dev, mut rng) }
+    p.add(name, move value)
+}
+
+/// Adds values spread evenly from `-bound` to `bound`.
+pub fn Params.add_uniform(mut p: Params, name: str, shape: [u64], bound: f32, mut rng: std.rand.Rng) -> Var {
+    let value = if p.blank { Tensor { shape: shape.to_vec(), data: [] } } else { Tensor { shape: shape.to_vec(), data: [rng.range_f32(-bound, bound) for _i in 0..numel(shape)] } }
+    p.add(name, move value)
+}
+
+/// Adds a tensor filled with `value`.
+pub fn Params.add_full(mut p: Params, name: str, shape: [u64], value: f32) -> Var {
+    let filled = if p.blank { Tensor { shape: shape.to_vec(), data: [] } } else { Tensor.full(shape, value) }
+    p.add(name, move filled)
+}
+
+/// Whether `p` came from `Params.blank`, so that new parameters should have shapes but no values.
+pub fn Params.is_blank(p: Params) -> bool { p.blank }
+
+/// Notes that `v` is the `[outputs, inputs]` weight of a linear layer. Older versions stored those
+/// the other way round, so `torch.io.load_old` has to know them.
+pub fn Params.mark_linear(mut p: Params, v: Var) requires v.id < p.linear.len() { p.linear[v.id] = true }
+
+/// Whether tensor `i` was marked with `mark_linear`.
+pub fn Params.is_linear(p: Params, i: u64) -> bool { p.linear[i] }
+
+/// Notes how older files hold `v`, for `torch.io.load_old`. Only for a layer that computes what the
+/// older one did.
+pub fn Params.mark_former(mut p: Params, v: Var, move former: Former) requires v.id < p.former.len() { p.former[v.id] = move former }
+
+/// What `mark_former` said of tensor `i`, or `Same`.
+pub fn Params.former(p: Params, i: u64) -> view Former { p.former[i] }
+
+/// Number of trainable scalars.
+pub fn Params.count(p: Params) -> u64 {
+    let n: u64 = 0
+    for v in p.values { n += numel(v.shape) }
+    n
+}
+
+/// Number of tensors.
+pub fn Params.len(p: Params) -> u64 { p.values.len() }
+
+pub fn Params.name(p: Params, i: u64) -> view str { p.names[i] }
+
+pub fn Params.value(p: Params, i: u64) -> view Tensor { p.values[i] }
+
+/// The index of the tensor called `name`.
+pub fn Params.find(p: Params, name: str) -> Option<u64> {
+    for i in 0..p.names.len() {
+        if p.names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Lends the elements of tensor `i` for changing in place, as an optimizer does.
+pub fn Params.data_mut(mut p: Params, i: u64) -> [f32] { p.values[i].data.items.slice_mut(0, p.values[i].data.len()) }
+
+/// Replaces tensor `i` with one of the same shape.
+pub fn Params.set(mut p: Params, i: u64, move value: Tensor) fails { ShapeError } {
+    if value.shape != p.values[i].shape { fail ShapeError.Mismatch { op: "set", left: p.values[i].shape.clone(), right: value.shape.clone() } }
+    p.values[i] = move value
+}

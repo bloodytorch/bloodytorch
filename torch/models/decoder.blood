@@ -1,0 +1,99 @@
+/// A stack of Transformer blocks in which each position sees only itself and earlier ones.
+namespace torch.models
+
+/// Attention to an encoder's output.
+priv struct CrossAttention { norm: Norm, attn: Attention }
+
+/// Causal self-attention, cross-attention if there is an encoder, then the feed-forward part.
+priv struct DecoderBlock {
+    attn_norm: Norm
+    attn: Attention
+    cross: Option<CrossAttention>
+    ff_norm: Norm
+    ff: Feed
+}
+
+/// Alone, a GPT-style model body for `LanguageModel`; made by `with_memory`, the second half of a
+/// sequence-to-sequence `Transformer`.
+pub struct Decoder {
+    priv positions: Option<torch.nn.Embedding>
+    priv blocks: Vec<DecoderBlock>
+    priv out_norm: Option<Norm>
+    priv order: NormOrder
+    priv uses_memory: bool
+    priv drop: torch.nn.Dropout
+    priv context: u64
+}
+
+/// What an encoder hands to a decoder: its `[batch, time, width]` output, and which positions of
+/// `[batch, time]` are real rather than padding (empty for all).
+pub struct Memory { pub values: torch.Var, pub keep: Vec<bool> = [] }
+
+/// A decoder that works alone.
+pub fn Decoder.new(mut p: torch.Params, name: str, c: TransformerConfig, mut rng: std.rand.Rng) -> Decoder requires c.is_valid() { build_decoder(mut p, name, c, false, mut rng) }
+
+/// A decoder whose blocks also attend to an encoder's output.
+pub fn Decoder.with_memory(mut p: torch.Params, name: str, c: TransformerConfig, mut rng: std.rand.Rng) -> Decoder requires c.is_valid() { build_decoder(mut p, name, c, true, mut rng) }
+
+priv fn build_decoder(mut p: torch.Params, name: str, c: TransformerConfig, uses_memory: bool, mut rng: std.rand.Rng) -> Decoder {
+    let positions = new_positions(mut p, "${name}.positions", c, mut rng)
+    let blocks: Vec<DecoderBlock> = []
+    for i in 0..c.layers {
+        let attn_norm = new_norm(mut p, "${name}.${i}.attn_norm", c)
+        let attn = Attention.new(mut p, "${name}.${i}.attn", c, mut rng)
+        let cross: Option<CrossAttention> = .None
+        if uses_memory {
+            let norm = new_norm(mut p, "${name}.${i}.cross_norm", c)
+            // Target and source positions aren't comparable, so nothing is rotated here.
+            let plain = TransformerConfig { positions: .Learned, ..c }
+            cross = .Some(CrossAttention { norm, attn: Attention.new(mut p, "${name}.${i}.cross", plain, mut rng) })
+        }
+        let ff_norm = new_norm(mut p, "${name}.${i}.ff_norm", c)
+        let ff = new_feed(mut p, "${name}.${i}.ff", c, mut rng)
+        blocks.push(DecoderBlock { attn_norm, attn, cross, ff_norm, ff })
+    }
+    let out_norm = new_out_norm(mut p, "${name}.out_norm", c)
+    Decoder { positions, blocks, out_norm, order: c.norm, uses_memory, drop: torch.nn.Dropout.new(c.dropout), context: c.context }
+}
+
+/// Maps `[batch, time, width]` to the same shape while reading `memory`. Only for a decoder made
+/// by `with_memory`. Padding in `x` must come after the real positions, which then never see it.
+pub fn Decoder.decode(d: Decoder, mut t: torch.Tape, x: torch.Var, memory: Memory) -> torch.Var fails { torch.ShapeError } {
+    let cache = torch.Cache.new()
+    d.decode_cached(mut t, x, .Some(memory.values), memory.keep, mut cache)?
+}
+
+/// `decode` that continues from `cache`. The encoder's output is needed only when `cache` is new.
+pub fn Decoder.decode_cached(d: Decoder, mut t: torch.Tape, x: torch.Var, memory: Option<torch.Var>, keep: [bool], mut cache: torch.Cache) -> torch.Var fails { torch.ShapeError } {
+    if !d.uses_memory { fail torch.ShapeError.Invalid { op: "decoder without memory", shape: t.shape(x).to_vec() } }
+    run_decoder(d, mut t, x, memory, keep, mut cache)?
+}
+
+impl torch.nn.SequenceModel for Decoder {
+    fn run(m: Self, mut t: torch.Tape, x: torch.Var, mut cache: torch.Cache) -> torch.Var fails { torch.ShapeError } { run_decoder(m, mut t, x, .None, [], mut cache)? }
+}
+
+priv fn run_decoder(d: Decoder, mut t: torch.Tape, x: torch.Var, memory: Option<torch.Var>, keep: [bool], mut cache: torch.Cache) -> torch.Var fails { torch.ShapeError } {
+    let visible = AttentionMask { keep: keep.to_vec() }
+    let h = add_positions(d.positions, d.drop, d.context, mut t, "decoder", x, cache.len())?
+    for b in d.blocks {
+        let a = part_input(b.attn_norm, d.order, mut t, h)?
+        let attended = attend_cached(b.attn, mut t, a, mut cache)?
+        let kept = d.drop.forward(mut t, attended)?
+        h = part_output(b.attn_norm, d.order, mut t, h, kept)?
+        if b.cross is .Some(c) {
+            let q = part_input(c.norm, d.order, mut t, h)?
+            let read = attend_memory(c.attn, mut t, q, memory, visible, mut cache)?
+            let kept_read = d.drop.forward(mut t, read)?
+            h = part_output(c.norm, d.order, mut t, h, kept_read)?
+        }
+        let f = part_input(b.ff_norm, d.order, mut t, h)?
+        let mapped = feed(b.ff, mut t, f)?
+        let kept_ff = d.drop.forward(mut t, mapped)?
+        h = part_output(b.ff_norm, d.order, mut t, h, kept_ff)?
+    }
+    match d.out_norm {
+        .Some(n) => normalize(n, mut t, h)?
+        .None => h
+    }
+}

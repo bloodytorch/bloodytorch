@@ -1,0 +1,289 @@
+/// Byte-level byte-pair encoding, the tokenizer of GPT-2 and many later models, read from a
+/// Hugging Face `tokenizer.json`.
+namespace torch.text
+
+/// Why a tokenizer file was refused.
+@derive(Eq, Show)
+pub enum TokenizerError {
+    /// The file isn't a valid `tokenizer.json`.
+    Malformed { why: str }
+    /// The file is well formed but describes a kind of tokenizer this package doesn't have.
+    Unsupported { what: str }
+}
+
+priv fn unsupported(what: str) -> TokenizerError { TokenizerError.Unsupported { what: what.clone() } }
+
+/// The result of merging two neighbouring tokens. Lower ranks merge first.
+@derive(Copy)
+priv struct Merge { rank: u64, id: u64 }
+
+priv struct SpecialText { text: str, id: u64 }
+
+pub struct Tokenizer {
+    /// The bytes that each token stands for.
+    priv pieces: Vec<Vec<u8>>
+    /// The token of each single byte. Some vocabularies lack control characters, which are then
+    /// left out of the text, as Hugging Face does.
+    priv bytes: Vec<Option<u64>>
+    /// By `pair_key`.
+    priv merges: Map<u64, Merge>
+    /// Tokens such as `<|endoftext|>`, which are recognized before anything else.
+    priv special: Vec<SpecialText>
+    /// Whether every digit is a word of its own.
+    priv split_digits: bool
+}
+
+pub fn Tokenizer.load(path: str) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, TokenizerError } { Tokenizer.from_json(std.sys.Fs.read(path)?)? }
+
+pub fn Tokenizer.from_json(text: [u8]) -> Tokenizer fails { TokenizerError } { read_tokenizer(text) catch { std.json.Bad { at, expected, .. } => fail TokenizerError.Malformed { why: "tokenizer.json at byte $at: expected $expected" }, _ => ? } }
+
+priv fn pair_key(a: u64, b: u64) -> u64 { (a << 32) | b }
+
+/// The character that stands for byte `b` in the file, which has no unprintable characters or
+/// spaces in its tokens: printable bytes stand for themselves and the rest follow from 256.
+priv fn byte_symbol(b: u64) -> u64 {
+    let after: u64 = 0
+    for i in 0..256 {
+        let printable = (i >= 33 && i <= 126) || (i >= 161 && i <= 172) || i >= 174
+        if i == b { return if printable { b } else { 256 + after } }
+        if !printable { after += 1 }
+    }
+    b
+}
+
+/// Checks that text is split the way `next_word` does it, and returns `split_digits`.
+priv fn read_splitter(c: std.json.Cursor) -> bool fails { std.json.Bad, TokenizerError } {
+    let kind = c.str_or("type", "")?
+    if kind == "ByteLevel" {
+        if c.bool_or("add_prefix_space", true)? || !c.bool_or("use_regex", true)? { fail unsupported("this ByteLevel pre-tokenizer") }
+        return false
+    }
+    if kind == "Digits" {
+        if !c.bool_or("individual_digits", false)? { fail unsupported("this Digits pre-tokenizer") }
+        return true
+    }
+    if kind != "Sequence" { fail unsupported("pre-tokenizer '$kind'") }
+    let digits = false
+    let last: str = ""
+    let parts = c.field("pretokenizers")?
+    while parts.next_elem()? is .Some(part) {
+        if last == "ByteLevel" { fail unsupported("a pre-tokenizer after ByteLevel") }
+        last = part.str_or("type", "")?
+        if last == "Sequence" { fail unsupported("nested pre-tokenizers") }
+        if read_splitter(part)? { digits = true }
+    }
+    if last != "ByteLevel" { fail unsupported("a tokenizer that isn't byte-level") }
+    digits
+}
+
+priv fn read_tokenizer(text: [u8]) -> Tokenizer fails { std.json.Bad, TokenizerError } {
+    let c = std.json.Cursor.new(text)
+    if c.get_field("normalizer")? is .Some(n) {
+        if n.kind()? != .Null { fail unsupported("a tokenizer with a normalizer") }
+    }
+    let split_digits = read_splitter(c.field("pre_tokenizer")?)?
+    if split_digits && c.field("pre_tokenizer")?.str_or("type", "")? == "Digits" { fail unsupported("a tokenizer that isn't byte-level") }
+    let model = c.field("model")?
+    if model.str_or("type", "BPE")? != "BPE" { fail unsupported("a tokenizer that isn't BPE") }
+
+    let byte_of: Map<u64, u8> = Map.new()
+    for b in 0..256 { byte_of.insert(byte_symbol(b), b.to_u8()) }
+    let ids: Map<str, u64> = Map.new()
+    let pieces: Vec<Vec<u8>> = []
+    let vocab = model.field("vocab")?
+    while vocab.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        let id = f.value.as_u64()?
+        // Ids are dense in practice; this only stops a bad file from using up the memory.
+        if id >= 1 << 24 { fail TokenizerError.Malformed { why: "token id $id" } }
+        while pieces.len() <= id { pieces.push([]) }
+        let raw: Vec<u8> = []
+        for ch in std.text.chars(name) {
+            if byte_of.lookup(ch.to_u64()) is .Some(b) { raw.push(b) }
+        }
+        pieces[id] = move raw
+        ids.insert(move name, id)
+    }
+    let merges: Map<u64, Merge> = Map.new()
+    let list = model.field("merges")?
+    let rank: u64 = 0
+    while list.next_elem()? is .Some(m) {
+        let (left, right) = read_merge(m)?
+        let known = (ids.lookup(left), ids.lookup(right), ids.lookup("$left$right"))
+        let (.Some(a), .Some(b), .Some(id)) = known else { fail TokenizerError.Malformed { why: "merge '$left $right' of unknown tokens" } }
+        merges.insert(pair_key(a, b), Merge { rank, id })
+        rank += 1
+    }
+    let special: Vec<SpecialText> = []
+    if c.get_field("added_tokens")? is .Some(tokens) {
+        let added = tokens
+        while added.next_elem()? is .Some(t) {
+            let content = t.field("content")?.as_str()?
+            let id = t.field("id")?.as_u64()?
+            if content == "" || id >= 1 << 24 { fail TokenizerError.Malformed { why: "added token $id" } }
+            while pieces.len() <= id { pieces.push([]) }
+            pieces[id] = std.bytes.of_str(content).clone()
+            special.push(SpecialText { text: content, id })
+        }
+    }
+    let bytes = [ids.lookup(symbol_text(byte_symbol(b))) for b in 0..256]
+    Tokenizer { pieces, bytes, merges, special, split_digits }
+}
+
+/// The text of the character numbered `c`, below 0x800.
+priv fn symbol_text(c: u64) -> str {
+    let raw: Vec<u8> = if c < 128 { [c.to_u8()] } else { [(0xc0 | (c >> 6)).to_u8(), (0x80 | (c & 63)).to_u8()] }
+    std.text.from_utf8_lossy(raw)
+}
+
+/// A merge is `"left right"`, or `["left", "right"]` in newer files.
+priv fn read_merge(m: std.json.Cursor) -> (str, str) fails { std.json.Bad, TokenizerError } {
+    if m.kind()? == .Array { return (m.index(0)?.as_str()?, m.index(1)?.as_str()?) }
+    let both = m.as_str()?
+    let .Ok(at) = try both.find(" ") else { fail TokenizerError.Malformed { why: "merge '$both'" } }
+    (both[0..at].clone(), both[at + 1..both.len()].clone())
+}
+
+@derive(Copy, Eq)
+priv enum CharKind { Space, Letter, Number, Other }
+
+priv fn kind_of(c: std.text.Char) -> CharKind {
+    if std.text.is_whitespace(c) { return .Space }
+    if is_letter(c) { return .Letter }
+    if is_number(c) { return .Number }
+    .Other
+}
+
+/// Where the run of characters of `kind` that starts at `at` ends.
+priv fn run_end(text: str, at: u64, end: u64, kind: CharKind) -> u64 {
+    let i = at
+    while i < end {
+        let d = std.text.decode_char(text, i)
+        if kind_of(d.c) != kind { break }
+        i += d.len
+    }
+    i
+}
+
+/// Whether `part` is at byte `at` of `text`, ending by `end`. Compares bytes, since a slice of the
+/// text that long could end inside a character.
+priv fn starts_at(text: str, at: u64, end: u64, part: str) -> bool {
+    if at + part.len() > end { return false }
+    for i in 0..part.len() {
+        if text.byte(at + i) != part.byte(i) { return false }
+    }
+    true
+}
+
+/// Where the word at `at` ends, before `end`. This is GPT-2's pattern:
+/// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`.
+priv fn next_word(text: str, at: u64, end: u64) -> u64 {
+    for s in ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"] {
+        if starts_at(text, at, end, s) { return at + s.len() }
+    }
+    let first = std.text.decode_char(text, at)
+    let start = if text.byte(at) == ' ' { at + 1 } else { at }
+    if start < end {
+        let kind = kind_of(std.text.decode_char(text, start).c)
+        if kind != .Space { return run_end(text, start, end, kind) }
+    }
+    // Spaces, leaving the last one to the word that follows.
+    let stop = run_end(text, at, end, .Space)
+    if stop == end { return stop }
+    let last = at
+    let i = at
+    while i < stop {
+        last = i
+        i += std.text.decode_char(text, i).len
+    }
+    if last > at { last } else { at + first.len }
+}
+
+/// Splits one word into tokens by merging its bytes, lowest rank first.
+priv fn encode_word(t: Tokenizer, word: [u8], mut out: Vec<u64>) {
+    let ids: Vec<u64> = []
+    for b in word {
+        if t.bytes[b.to_u64()] is .Some(id) { ids.push(id) }
+    }
+    while ids.len() > 1 {
+        let best: Option<Merge> = .None
+        let at: u64 = 0
+        for i in 0..ids.len() - 1 {
+            if t.merges.lookup(pair_key(ids[i], ids[i + 1])) is .Some(m) {
+                if best is .Some(b) && b.rank <= m.rank { continue }
+                best = .Some(m)
+                at = i
+            }
+        }
+        let .Some(m) = best else { break }
+        ids[at] = m.id
+        for i in at + 1..ids.len() - 1 { ids[i] = ids[i + 1] }
+        ids.truncate(ids.len() - 1)
+    }
+    out.append_copy(ids)
+}
+
+/// Tokens for text between special tokens.
+priv fn encode_plain(t: Tokenizer, text: str, mut out: Vec<u64>) {
+    let bytes = std.bytes.of_str(text)
+    let from: u64 = 0
+    while from < text.len() {
+        // With `split_digits`, a digit or a stretch without any; otherwise everything.
+        let end = text.len()
+        if t.split_digits {
+            let first = std.text.decode_char(text, from)
+            end = from + first.len
+            if !is_number(first.c) {
+                while end < text.len() {
+                    let d = std.text.decode_char(text, end)
+                    if is_number(d.c) { break }
+                    end += d.len
+                }
+            }
+        }
+        while from < end {
+            let stop = next_word(text, from, end)
+            encode_word(t, bytes[from..stop], mut out)
+            from = stop
+        }
+    }
+}
+
+pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let found: Option<u64> = .None
+        for i in 0..t.special.len() {
+            let s = t.special[i].text.len()
+            if starts_at(text, at, text.len(), t.special[i].text) {
+                // The longest wins if one special token begins with another.
+                if found is .Some(k) && t.special[k].text.len() >= s { continue }
+                found = .Some(i)
+            }
+        }
+        if found is .Some(k) {
+            encode_plain(t, text[from..at], mut out)
+            out.push(t.special[k].id)
+            at += t.special[k].text.len()
+            from = at
+        } else {
+            at += std.text.decode_char(text, at).len
+        }
+    }
+    encode_plain(t, text[from..text.len()], mut out)
+    out
+}
+
+/// The text of `ids`; bytes that aren't valid UTF-8, such as half a character, become `U+FFFD`.
+pub fn Tokenizer.decode(t: Tokenizer, ids: [u64]) -> str {
+    let raw: Vec<u8> = []
+    for id in ids {
+        if id < t.pieces.len() { raw.append_copy(t.pieces[id]) }
+    }
+    std.text.from_utf8_lossy(raw)
+}
+
+/// The number of tokens.
+pub fn Tokenizer.len(t: Tokenizer) -> u64 { t.pieces.len() }

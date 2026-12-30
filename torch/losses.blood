@@ -1,0 +1,180 @@
+/// Loss functions.
+namespace torch
+
+/// What a loss makes of the losses of single rows.
+@derive(Copy, Eq, Show)
+pub enum Reduction {
+    /// Their mean. With class weights, their weighted sum divided by the sum of the weights.
+    Mean
+    Sum
+    /// Each row's own loss, with 0 for ignored rows.
+    None
+}
+
+/// The arguments of PyTorch's `cross_entropy`, with its defaults.
+@derive(Eq, Show)
+pub struct CrossEntropyOptions {
+    /// How much a row counts, by its class: one number per class.
+    pub weight: Option<Vec<f32>> = .None
+    /// The target of rows that don't count, such as a padding token. PyTorch's default, -100, isn't a
+    /// token either.
+    pub ignore_index: Option<u64> = .None
+    pub reduction: Reduction = .Mean
+    /// The share of each target, from 0 to 1, that is spread evenly over all classes.
+    pub label_smoothing: f32 = 0.0f32
+}
+
+/// The negative log-likelihood of `targets` under `logits` of shape `[rows, classes]`, `[classes]` with
+/// one target, or `[rows, classes, ..]` with targets for `[rows, ..]` in order. If no row counts, the
+/// mean is NaN.
+pub fn Tape.cross_entropy(mut t: Tape, logits: Var, targets: [u64], options: CrossEntropyOptions = CrossEntropyOptions {}) -> Var fails { ShapeError } {
+    let shape = t.shape(logits).to_vec()
+    let (x, losses) = class_rows(mut t, logits)?
+    let (rows, classes) = (t.shape(x)[0], t.shape(x)[1])
+    if rows != targets.len() { fail ShapeError.Mismatch { op: "cross_entropy", left: shape, right: [targets.len()] } }
+    if options.weight is .Some(w) {
+        if w.len() != classes { fail ShapeError.Mismatch { op: "cross_entropy weight", left: shape, right: [w.len()] } }
+    }
+    let smooth = options.label_smoothing
+    if !(smooth >= 0.0f32 && smooth <= 1.0f32) { fail ShapeError.Invalid { op: "cross_entropy label_smoothing", shape } }
+    let kept: Vec<u64> = []
+    for r in 0..rows {
+        if options.ignore_index == .Some(targets[r]) { continue }
+        if targets[r] >= classes { fail ShapeError.Mismatch { op: "cross_entropy", left: shape, right: [targets[r]] } }
+        kept.push(r)
+    }
+    let plain = options.weight.is_none() && smooth == 0.0f32
+    if options.reduction == .Mean && (plain || kept.is_empty()) { return record_op(mut t, [], .CrossEntropy { logits: x.id, targets: targets.to_vec(), skip: options.ignore_index, counted: kept.len() }) }
+    if kept.is_empty() {
+        let none = t.embedding(x, [])?
+        if options.reduction == .Sum { return t.sum(none) }
+        let zeros = t.leaf(Tensor.zeros([rows]))
+        let still = t.sum(none)
+        let all = t.add(zeros, still)?
+        return t.reshape(all, losses)?
+    }
+    let picked = if kept.len() == rows { x } else { t.embedding(x, kept)? }
+    let wanted = [targets[r] for r in kept]
+    let weights: Vec<f32> = match options.weight {
+        .Some(w) => w.clone()
+        .None => Vec.filled<f32>(classes, 1.0f32)
+    }
+    if options.reduction == .None {
+        let each = each_loss(mut t, picked, wanted, weights, smooth)?
+        let placed = if kept.len() == rows { each } else { t.scatter(each, kept, rows)? }
+        return t.reshape(placed, losses)?
+    }
+    let total = total_loss(mut t, picked, wanted, weights, smooth)?
+    if options.reduction == .Sum { return total }
+    let by = 0.0f32
+    for y in wanted { by += weights[y] }
+    t.scale(total, 1.0f32 / by)
+}
+
+/// `logits` as `[rows, classes]`, and the shape of one loss per row.
+priv fn class_rows(mut t: Tape, logits: Var) -> (Var, Vec<i64>) fails { ShapeError } {
+    let shape = [d.to_i64() for d in t.shape(logits)]
+    if shape.is_empty() { fail invalid_of(t, "cross_entropy", logits) }
+    if shape.len() == 1 { return (t.reshape(logits, [1, shape[0]])?, []) }
+    if shape.len() == 2 { return (logits, [shape[0]]) }
+    let (rows, classes) = (shape[0], shape[1])
+    let losses: Vec<i64> = [rows]
+    let inner: i64 = 1
+    for d in 2..shape.len() {
+        losses.push(shape[d])
+        inner *= shape[d]
+    }
+    let flat = t.reshape(logits, [rows, classes, inner])?
+    let last = t.transpose(flat, 1, 2)?
+    (t.reshape(last, [rows * inner, classes])?, move losses)
+}
+
+/// The mean of the losses of all rows, without options.
+priv fn plain_loss(mut t: Tape, x: Var, targets: [u64]) -> Var { record_op(mut t, [], .CrossEntropy { logits: x.id, targets: targets.to_vec(), skip: .None, counted: targets.len() }) }
+
+/// The class in each row to measure the others from: the largest logit, which can't be minus infinity
+/// unless all are. A lazy tape doesn't know it, and takes the target.
+priv fn anchors(t: Tape, x: Var, targets: [u64]) -> Vec<u64> {
+    if t.is_lazy() { return targets.to_vec() }
+    let classes = t.shape(x)[1]
+    let data = t.value(x).data.view_of()
+    let out: Vec<u64> = []
+    for r in 0..targets.len() {
+        let best: u64 = 0
+        for c in 1..classes { if data[r * classes + c] > data[r * classes + best] { best = c } }
+        out.push(best)
+    }
+    out
+}
+
+/// For each row, how far the logit of its anchor is above that of each class, added up with the
+/// classes' weights: `[rows, 1]`.
+priv fn spread(mut t: Tape, x: Var, anchor: [u64], weights: [f32]) -> Var fails { ShapeError } {
+    let classes = t.shape(x)[1]
+    let flat = t.reshape(x, [-1, 1])?
+    let top = t.embedding(flat, [r * classes + anchor[r] for r in 0..anchor.len()])?
+    let below = t.sub(top, x)?
+    let by_class = t.leaf(Tensor.from_vec([classes, 1], weights.to_vec())?)
+    t.matmul(below, by_class)?
+}
+
+priv fn total_of(weights: [f32]) -> f32 {
+    let total = 0.0f32
+    for w in weights { total += w }
+    total
+}
+
+/// The weighted sum of the losses of all rows. The loss for class `c` is that for the anchor plus the
+/// distance between the two logits, so the evenly spread share needs one loss per row, not one per
+/// class.
+priv fn total_loss(mut t: Tape, x: Var, targets: [u64], weights: [f32], smooth: f32) -> Var fails { ShapeError } {
+    // Rows of equal weight share one operation.
+    let seen: Vec<f32> = []
+    for y in targets { if !seen.contains(weights[y]) { seen.push(weights[y]) } }
+    let parts: Vec<Var> = []
+    for w in seen {
+        let rows: Vec<u64> = []
+        for r in 0..targets.len() { if weights[targets[r]] == w { rows.push(r) } }
+        let some = if rows.len() == targets.len() { x } else { t.embedding(x, rows)? }
+        let mean = plain_loss(mut t, some, [targets[r] for r in rows])
+        parts.push(t.scale(mean, rows.len().to_f32() * w * (1.0f32 - smooth)))
+    }
+    if smooth > 0.0f32 {
+        let share = smooth / weights.len().to_f32()
+        let anchor = anchors(t, x, targets)
+        let mean = plain_loss(mut t, x, anchor)
+        parts.push(t.scale(mean, targets.len().to_f32() * total_of(weights) * share))
+        let rest = spread(mut t, x, anchor, weights)?
+        let added = t.sum(rest)
+        parts.push(t.scale(added, share))
+    }
+    let total = parts[0]
+    for i in 1..parts.len() { total = t.add(total, parts[i])? }
+    total
+}
+
+/// The weighted loss of each row, as `[rows, 1]`.
+priv fn each_loss(mut t: Tape, x: Var, targets: [u64], weights: [f32], smooth: f32) -> Var fails { ShapeError } {
+    let own = plain_losses(mut t, x, targets)?
+    let by_row = t.leaf(Tensor.from_vec([targets.len(), 1], [weights[y] * (1.0f32 - smooth) for y in targets])?)
+    let total = t.mul(own, by_row)?
+    if smooth == 0.0f32 { return total }
+    let share = smooth / weights.len().to_f32()
+    let anchor = anchors(t, x, targets)
+    let top = plain_losses(mut t, x, anchor)?
+    let even = t.scale(top, total_of(weights) * share)
+    let rest = t.scale(spread(mut t, x, anchor, weights)?, share)
+    let spread_out = t.add(even, rest)?
+    t.add(total, spread_out)?
+}
+
+/// Each row's loss without options, as `[rows, 1]`. This records three operations per row.
+priv fn plain_losses(mut t: Tape, x: Var, targets: [u64]) -> Var fails { ShapeError } {
+    let parts: Vec<Var> = []
+    for r in 0..targets.len() {
+        let row = t.embedding(x, [r])?
+        let loss = plain_loss(mut t, row, [targets[r]])
+        parts.push(t.reshape(loss, [1, 1])?)
+    }
+    t.cat(parts)?
+}

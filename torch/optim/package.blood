@@ -1,0 +1,7 @@
+/// `torch.optim`: the Adam optimizer and gradient clipping.
+Package {
+    name: "torch.optim"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "torch", caps: [] }]
+}

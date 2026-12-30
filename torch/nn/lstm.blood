@@ -1,0 +1,40 @@
+/// A long short-term memory network.
+namespace torch.nn
+
+/// The optional arguments of PyTorch's `LSTM`, with its defaults. Its `proj_size` isn't supported.
+@derive(Copy, Eq, Show)
+pub struct LSTMOptions {
+    pub bias: bool = true
+    /// Whether `LSTM.forward` takes and gives `[batch, time, ..]` rather than `[time, batch, ..]`.
+    pub batch_first: bool = false
+    /// Chance of dropping each output of every layer but the last, in training.
+    pub dropout: f32 = 0.0f32
+    /// Also read the sequence from its end, with separate weights. Outputs are then twice as wide.
+    pub bidirectional: bool = false
+}
+
+/// Stacked LSTM layers. Each has a hidden state `h`, which is also its output, and a cell state `c`.
+pub struct LSTM { priv net: Recurrent }
+
+/// Weights and biases start uniform within `1 / sqrt(hidden)` of 0, and have PyTorch's names, such as
+/// `weight_ih_l0`. Each holds the parts of the input gate, forget gate, candidate and output gate, in
+/// that order.
+pub fn LSTM.new(mut p: torch.Params, name: str, inputs: u64, hidden: u64, layers: u64, mut rng: std.rand.Rng, options: LSTMOptions = LSTMOptions {}) -> LSTM requires hidden > 0 && layers > 0 && options.dropout >= 0.0f32 && options.dropout <= 1.0f32 {
+    LSTM { net: new_recurrent(mut p, name, .LSTM, inputs, hidden, layers, RecurrentOptions { bias: options.bias, batch_first: options.batch_first, dropout: options.dropout, bidirectional: options.bidirectional }, mut rng) }
+}
+
+/// The last layer's output at every step, and the final `(h, c)` of every layer. The shapes are those of
+/// `RNN.forward`; `start` is `(h0, c0)`, zeros if left out.
+pub fn LSTM.forward(m: LSTM, mut t: torch.Tape, x: torch.Var, start: Option<(torch.Var, torch.Var)> = .None) -> (torch.Var, (torch.Var, torch.Var)) fails { torch.ShapeError } {
+    let starts: [Option<torch.Var>; 2] = match start {
+        .Some(s) => [.Some(s.0), .Some(s.1)]
+        .None => [.None, .None]
+    }
+    let (out, last) = run_module(m.net, mut t, "lstm", x, starts)?
+    (out, (last[0], last[1]))
+}
+
+/// Takes and gives `[batch, time, ..]`, whatever `batch_first` says. Fails if `bidirectional`.
+impl SequenceModel for LSTM {
+    fn run(m: Self, mut t: torch.Tape, x: torch.Var, mut cache: torch.Cache) -> torch.Var fails { torch.ShapeError } { run_sequence(m.net, mut t, "lstm", x, mut cache)? }
+}

@@ -1,0 +1,70 @@
+namespace torch.models
+
+/// Whether generating with a cache matches recomputing the whole window for every token, both
+/// within the context and after the text outgrows it.
+priv fn cache_matches<M: torch.nn.SequenceModel>(move p: torch.Params, move body: M, mut rng: std.rand.Rng) -> bool fails { torch.ShapeError } {
+    let model = LanguageModel.new<M>(mut p, 11, 16, move body, mut rng)
+    let context: u64 = 9
+    let cached: Vec<u64> = [1, 7, 3]
+    model.generate(p, mut cached, 14, context, 0.0f32, mut rng)?
+    let plain: Vec<u64> = [1, 7, 3]
+    for _i in 0..14 {
+        let from = plain.len() - std.num.min(plain.len(), context)
+        let window = plain[from..plain.len()].to_vec()
+        let t = p.tape()
+        let out = model.logits(mut t, window, 1)?
+        let all = t.value(out).data.view_of()
+        plain.push(most_likely(all[all.len() - 11..all.len()]))
+    }
+    // Greedy text can hide small differences, so compare one step's logits too.
+    let cache = torch.Cache.new()
+    let first = p.tape()
+    let _ = model.next_logits(mut first, [1, 7, 3, 5], mut cache)?
+    cache.commit(first, 4)
+    let second = p.tape()
+    let a = model.next_logits(mut second, [2, 9], mut cache)?
+    let whole = p.tape()
+    let b = model.logits(mut whole, [1, 7, 3, 5, 2, 9], 1)?
+    cached == plain && all_close(second.value(a).data, whole.value(b).data[55..66], 0.0001f32)
+}
+
+test "cached generation matches recomputing, for every kind of model" {
+    let base = TransformerConfig { width: 16, heads: 4, layers: 2, context: 9 }
+    let configs: Vec<TransformerConfig> = [
+        base
+        TransformerConfig { positions: .Rotary(10000.0f32), ..base }
+        TransformerConfig { positions: .Rotary(10000.0f32), kv_heads: .Some(2), norm_kind: .Rms, gated: true, bias: false, activation: .Silu, ..base }
+        TransformerConfig { experts: .Some(Experts { count: 4, top_k: 2 }), norm: .After, ..base }
+    ]
+    for c in configs {
+        let rng = std.rand.seeded(2)
+        let p = torch.Params.new()
+        let body = Decoder.new(mut p, "decoder", c, mut rng)
+        assert cache_matches(move p, move body, mut rng)?
+    }
+    let rng = std.rand.seeded(2)
+    let p = torch.Params.new()
+    let rnn = torch.nn.RNN.new(mut p, "rnn", 16, 16, 2, mut rng)
+    assert cache_matches(move p, move rnn, mut rng)?
+    let q = torch.Params.new()
+    let lstm = torch.nn.LSTM.new(mut q, "lstm", 16, 16, 2, mut rng)
+    assert cache_matches(move q, move lstm, mut rng)?
+}
+
+test "a cached encoder-decoder matches recomputing" {
+    let rng = std.rand.seeded(5)
+    let p = torch.Params.new()
+    let c = TransformerConfig { width: 8, heads: 2, layers: 2, context: 8 }
+    let m = Seq2Seq.new(mut p, "t", 9, 9, 0, c, mut rng)
+    let source: Vec<u64> = [3, 4, 5]
+    // Token 99 doesn't exist, so generation runs to its limit.
+    let cached = m.generate(p, source, 1, 99, 6)?
+    let target: Vec<u64> = [1]
+    for _i in 0..6 {
+        let t = p.tape()
+        let out = m.logits(mut t, source, target, 1)?
+        let all = t.value(out).data.view_of()
+        target.push(most_likely(all[all.len() - 9..all.len()]))
+    }
+    assert cached == target[1..7].to_vec()
+}

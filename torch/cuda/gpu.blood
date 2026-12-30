@@ -1,0 +1,550 @@
+/// Trains and runs `torch` models on the GPU.
+///
+/// The model code is the same as on the CPU, but it builds its graph on a lazy tape
+/// (`Params.graph`), which only records operations; `Gpu` then runs them.
+namespace torch.cuda
+
+/// Memory that holds nothing.
+priv const NONE: Buffer = Buffer { ptr: 0, capacity: 0 }
+
+/// A model's weights and optimizer state on a GPU.
+pub struct Gpu {
+    priv device: Device
+    priv weights: Vec<Buffer>
+    priv counts: Vec<u64>
+    /// Adam's running averages, made by the first `train_step`.
+    priv mean: Vec<Buffer>
+    priv square: Vec<Buffer>
+    /// The largest squares so far, made by the first step with `amsgrad`.
+    priv largest: Vec<Buffer>
+    /// How often each parameter was updated.
+    priv updates: Vec<u64>
+    priv steps: u64
+    /// The entries of the cache that `next_logits` continues.
+    priv held: Vec<Buffer>
+    /// Memory to give back when the current call ends.
+    priv temporary: Vec<Buffer>
+}
+
+/// Starts the GPU and copies the weights of `p` to it.
+pub fn Gpu.open(p: torch.Params) -> Gpu needs { Cu } fails { CudaError } {
+    let device = Device.open()?
+    let weights: Vec<Buffer> = []
+    let counts: Vec<u64> = []
+    for i in 0..p.len() {
+        weights.push(device.upload(p.value(i).data)?)
+        counts.push(p.value(i).data.len())
+    }
+    Gpu { device, weights, counts, mean: [], square: [], largest: [], updates: Vec.filled<u64>(p.len(), 0), steps: 0, held: [], temporary: [] }
+}
+
+/// Copies the weights back into `p`, which must have the same parameters.
+pub fn Gpu.download(mut g: Gpu, mut p: torch.Params) needs { Cu } fails { CudaError, torch.ShapeError } {
+    for i in 0..g.weights.len() {
+        let data = g.device.read(g.weights[i], g.counts[i])?
+        p.set(i, torch.Tensor { shape: p.value(i).shape.clone(), data })?
+    }
+}
+
+/// Frees the GPU.
+pub fn Gpu.close(move g: Gpu) needs { Cu } { Device.close(move g.device) }
+
+/// Number of training steps taken.
+pub fn Gpu.steps(g: Gpu) -> u64 { g.steps }
+
+/// The value of `v`, a node of the lazy tape `t`.
+pub fn Gpu.evaluate(mut g: Gpu, t: torch.Tape, v: torch.Var) -> Vec<f32> needs { Cu } fails { CudaError } {
+    let values = forward(mut g, t)?
+    let out = g.device.read(values[v.id], numel_of(t, v.id))?
+    g.end_call()
+    out
+}
+
+/// The value of `loss` and its gradient for every parameter, for checking against the CPU. It is
+/// empty for parameters that the loss doesn't depend on.
+pub fn Gpu.gradients(mut g: Gpu, t: torch.Tape, loss: torch.Var) -> (f32, Vec<Vec<f32>>) needs { Cu } fails { CudaError } {
+    let values = forward(mut g, t)?
+    let grads = backward(mut g, t, values, loss)?
+    let value = g.device.read(values[loss.id], 1)?[0]
+    let reached = reached(mut g, t, values, loss)?
+    let out: Vec<Vec<f32>> = []
+    for i in 0..g.weights.len() { out.push(if !reached[i] { [] } else { g.device.read(grads[i], g.counts[i])? }) }
+    g.end_call()
+    (value, out)
+}
+
+/// For each node of `t`, whether `loss` depends on it, given the values `v`. An expert that no token
+/// chose ran anyway, but doesn't count.
+priv fn reached(mut g: Gpu, t: torch.Tape, v: [Buffer], loss: torch.Var) -> Vec<bool> needs { Cu } fails { CudaError } {
+    let open: Vec<bool> = []
+    // A NaN isn't 0, so it opens the gate.
+    for gate in t.gates() { open.push(sum_of(mut g, v[gate.share.id], numel_of(t, gate.share.id), false)? != 0.0f32) }
+    t.reached(loss, open)
+}
+
+/// One Adam step with the options `o` on `loss`, a scalar of the lazy tape `t`. `max_norm` limits the joint norm of the
+/// gradients, as `torch.optim.clip_grad_norm_` does; `.None` leaves them alone, which also saves
+/// measuring them. Returns the loss from before the update.
+pub fn Gpu.train_step(mut g: Gpu, t: torch.Tape, loss: torch.Var, o: torch.optim.AdamOptions, max_norm: Option<f32>) -> f32 needs { Cu } fails { CudaError } requires o.is_valid() {
+    if g.mean.is_empty() {
+        for i in 0..g.weights.len() {
+            for second in [false, true] {
+                let b = g.device.alloc(g.counts[i])?
+                g.device.zero(b, g.counts[i])?
+                if second { g.square.push(b) } else { g.mean.push(b) }
+            }
+        }
+    }
+    if o.amsgrad && g.largest.is_empty() {
+        for i in 0..g.weights.len() {
+            let b = g.device.alloc(g.counts[i])?
+            g.device.zero(b, g.counts[i])?
+            g.largest.push(b)
+        }
+    }
+    let values = forward(mut g, t)?
+    let grads = backward(mut g, t, values, loss)?
+    let reached = reached(mut g, t, values, loss)?
+    let by = 1.0f32
+    if max_norm is .Some(limit) {
+        let norms: Vec<f32> = []
+        for i in 0..g.weights.len() {
+            if reached[i] { norms.push(sum_of(mut g, grads[i], g.counts[i], true)?.sqrt()) }
+        }
+        by = torch.optim.clip_factor(torch.optim.vector_norm(norms, 2.0f32), limit)
+    }
+    if o.maximize { by = -by }
+    let kernel: Kernel = if o.amsgrad { .AdamAmsgrad } else { .Adam }
+    g.steps += 1
+    for i in 0..g.weights.len() {
+        if !reached[i] { continue }
+        g.updates[i] += 1
+        let a = o.at_step(g.updates[i])
+        let n = g.counts[i]
+        let largest: u64 = if o.amsgrad { g.largest[i].ptr } else { 0 }
+        g.device.launch(kernel, blocks(n), [g.weights[i].ptr, grads[i].ptr, g.mean[i].ptr, g.square[i].ptr, largest, n, bits(by), bits(o.weight_decay), bits(a.keep1), bits(a.add1), bits(a.keep2), bits(a.add2), bits(a.size), bits(a.square_fix), bits(o.eps)])?
+    }
+    let value = g.device.read(values[loss.id], 1)?[0]
+    g.end_call()
+    value
+}
+
+/// `LanguageModel.generate` on the GPU: appends `count` tokens to `ids`. `p` only gives the shapes;
+/// the weights are the ones on the GPU.
+pub fn Gpu.generate<M: torch.nn.SequenceModel>(mut g: Gpu, m: torch.models.LanguageModel<M>, p: torch.Params, mut ids: Vec<u64>, count: u64, context: u64, temperature: f32, mut rng: std.rand.Rng) needs { Cu } fails { CudaError, torch.ShapeError } {
+    let cache = torch.Cache.new()
+    for _i in 0..count {
+        let input = torch.models.next_input(ids, mut cache, context).to_vec()
+        let t = p.graph(.None)
+        let out = m.next_logits(mut t, input, mut cache)?
+        let values = forward(mut g, t)?
+        let logits = g.device.read(values[out.id], numel_of(t, out.id))?
+        g.keep([values[v.id] for v in cache.pending()])
+        cache.commit(t, input.len())
+        ids.push(torch.models.sample(logits, temperature, mut rng))
+    }
+}
+
+/// Ends a call, giving back its memory.
+priv fn Gpu.end_call(mut g: Gpu) { g.keep([]) }
+
+/// Ends a call, keeping only `kept` as the new `held`.
+priv fn Gpu.keep(mut g: Gpu, move kept: Vec<Buffer>) {
+    let old = std.mem.take(mut g.temporary)
+    for b in g.held { old.push(b) }
+    let seen: Vec<u64> = []
+    for b in old {
+        let used = seen.contains(b.ptr)
+        for k in kept { used = used || k.ptr == b.ptr }
+        if !used {
+            seen.push(b.ptr)
+            g.device.release(b)
+        }
+    }
+    g.held = move kept
+}
+
+/// Memory for the rest of this call.
+priv fn Gpu.fresh(mut g: Gpu, count: u64) -> Buffer needs { Cu } fails { CudaError } {
+    let b = g.device.alloc(count)?
+    g.temporary.push(b)
+    b
+}
+
+priv fn Gpu.zeros(mut g: Gpu, count: u64) -> Buffer needs { Cu } fails { CudaError } {
+    let b = g.fresh(count)?
+    g.device.zero(b, count)?
+    b
+}
+
+priv fn Gpu.floats(mut g: Gpu, data: [f32]) -> Buffer needs { Cu } fails { CudaError } {
+    let b = g.device.upload(data)?
+    g.temporary.push(b)
+    b
+}
+
+priv fn Gpu.numbers(mut g: Gpu, ids: [u64]) -> Buffer needs { Cu } fails { CudaError } {
+    let b = g.device.upload_ids(ids)?
+    g.temporary.push(b)
+    b
+}
+
+/// A float as a kernel argument.
+priv fn bits(x: f32) -> u64 { x.to_bits().to_u64() }
+
+/// Blocks for one thread per element.
+priv fn blocks(n: u64) -> u64 { (n + BLOCK - 1) / BLOCK }
+
+priv fn shape_of(t: torch.Tape, id: u64) -> [u64] { t.shape(torch.Var { id }) }
+
+priv fn numel_of(t: torch.Tape, id: u64) -> u64 { torch.numel(shape_of(t, id)) }
+
+/// The last dimension, or 1 for a scalar.
+priv fn width_of(t: torch.Tape, id: u64) -> u64 {
+    let s = shape_of(t, id)
+    if s.len() == 0 { 1 } else { s[s.len() - 1] }
+}
+
+/// Elements per block when adding up a whole buffer.
+priv const SUM_WIDTH: u64 = 16384
+
+/// The sum of `n` elements, or of their squares, read back from the GPU.
+priv fn sum_of(mut g: Gpu, b: Buffer, n: u64, squares: bool) -> f32 needs { Cu } fails { CudaError } {
+    let total = add_up(mut g, b, n, squares)?
+    g.device.read(total, 1)?[0]
+}
+
+/// One number: the sum of `n` elements, or of their squares.
+priv fn add_up(mut g: Gpu, b: Buffer, n: u64, squares: bool) -> Buffer needs { Cu } fails { CudaError } {
+    let from = b
+    let left = n
+    let kernel: Kernel = if squares { .RowSquares } else { .RowSum }
+    loop {
+        let rows = std.num.max((left + SUM_WIDTH - 1) / SUM_WIDTH, 1)
+        let to = g.fresh(rows)?
+        g.device.launch(kernel, rows, [to.ptr, from.ptr, left, SUM_WIDTH])?
+        if rows == 1 { return to }
+        from = to
+        left = rows
+        kernel = .RowSum
+    }
+}
+
+/// The sines and cosines that `Rotary` reads, for `time` positions from `start`.
+priv fn turns(time: u64, width: u64, start: u64, base: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for p in 0..time {
+        for i in 0..width / 2 {
+            let angle = (start + p).to_f64() * std.f64.pow(base.to_f64(), -2.0 * i.to_f64() / width.to_f64())
+            let (s, c) = std.f64.sin_cos(angle)
+            out.push(s.to_f32())
+            out.push(c.to_f32())
+        }
+    }
+    out
+}
+
+/// The sizes `Transpose` needs to swap `d0 < d1` of `shape`: rows, between, columns, inner.
+priv fn swap_sizes(shape: [u64], d0: u64, d1: u64) -> (u64, u64, u64, u64) { (shape[d0], torch.numel(shape[d0 + 1..d1]), shape[d1], torch.numel(shape[d1 + 1..shape.len()])) }
+
+/// Rows of `a` added to row `ids[r]` of `out`, grouped by id so that the order of additions, and
+/// so the rounding, never changes.
+priv fn gather(mut g: Gpu, out: Buffer, a: Buffer, ids: [u64], width: u64, skip: Option<u64> = .None) needs { Cu } fails { CudaError } {
+    let order = [i for i in 0..ids.len() if skip != .Some(ids[i])]
+    if order.is_empty() { return }
+    order.sort_by { (x: u64, y: u64) -> Ordering => ids[x].cmp(ids[y]).then(x.cmp(y)) }
+    let unique: Vec<u64> = []
+    let starts: Vec<u64> = []
+    for i in 0..order.len() {
+        if i == 0 || ids[order[i]] != ids[order[i - 1]] {
+            unique.push(ids[order[i]])
+            starts.push(i)
+        }
+    }
+    starts.push(order.len())
+    let n = unique.len() * width
+    let (u, s, r) = (g.numbers(unique)?, g.numbers(starts)?, g.numbers(order)?)
+    g.device.launch(.GatherAdd, blocks(n), [out.ptr, a.ptr, u.ptr, s.ptr, r.ptr, n, width])?
+}
+
+/// Runs every operation of `t`. The result has the memory of each node, parameters first.
+priv fn forward(mut g: Gpu, t: torch.Tape) -> Vec<Buffer> needs { Cu } fails { CudaError } {
+    let v = g.weights.clone()
+    for op in t.ops() {
+        let b = forward_node(mut g, t, op, v.len(), v)?
+        v.push(b)
+    }
+    v
+}
+
+priv fn forward_node(mut g: Gpu, t: torch.Tape, op: torch.Op, id: u64, v: [Buffer]) -> Buffer needs { Cu } fails { CudaError } {
+    let n = numel_of(t, id)
+    match op {
+        .Leaf => return g.floats(t.value(torch.Var { id }).data)?
+        .Held(slot) => return g.held[slot]
+        .Reshape(a) => return v[a]
+        _ => {}
+    }
+    let zeroed = op is .Matmul { .. } || op is .MatmulT { .. } || op is .Scatter { .. }
+    let out = if zeroed { g.zeros(n)? } else { g.fresh(n)? }
+    let o = out.ptr
+    let all = blocks(n)
+    match op {
+        .Leaf => {}
+        .Held(_) => {}
+        .Reshape(_) => {}
+        .Add { a, b } => g.device.launch(.Add, all, [o, v[a].ptr, v[b].ptr, n, numel_of(t, b)])?
+        .Sub { a, b } => g.device.launch(.Sub, all, [o, v[a].ptr, v[b].ptr, n, numel_of(t, b)])?
+        .Mul { a, b } => g.device.launch(.Mul, all, [o, v[a].ptr, v[b].ptr, n, numel_of(t, b)])?
+        .Scale { a, by } => g.device.launch(.Scale, all, [o, v[a].ptr, n, bits(by)])?
+        .Matmul { a, b } => {
+            if torch.mat_dims(shape_of(t, a), shape_of(t, b)) is .Some(d) { g.device.launch(.MatmulAdd, all, [o, v[a].ptr, v[b].ptr, d.m, d.k, d.n, d.batches])? }
+        }
+        .MatmulT { a, b } => {
+            let flat = transposed(mut g, v[b], shape_of(t, b)[0], shape_of(t, b)[1])?
+            let k = shape_of(t, b)[1]
+            g.device.launch(.MatmulAdd, all, [o, v[a].ptr, flat.ptr, numel_of(t, a) / k, k, shape_of(t, b)[0], 1])?
+        }
+        .Transpose { a, d0, d1 } => {
+            let (rows, between, columns, inner) = swap_sizes(shape_of(t, a), d0, d1)
+            g.device.launch(.Transpose, all, [o, v[a].ptr, n, rows, between, columns, inner])?
+        }
+        .Slice { a, dim, start } => {
+            let from = shape_of(t, a)
+            let inner = torch.numel(from[dim + 1..from.len()])
+            let len = shape_of(t, id)[dim] * inner
+            g.device.launch(.Copy, all, [o, v[a].ptr, n, len, len, 0, from[dim] * inner, start * inner])?
+        }
+        .Concat { parts, dim } => {
+            let to = shape_of(t, id)
+            let inner = torch.numel(to[dim + 1..to.len()])
+            let at: u64 = 0
+            for p in parts {
+                let len = shape_of(t, p)[dim] * inner
+                let count = numel_of(t, p)
+                g.device.launch(.Copy, blocks(count), [o, v[p].ptr, count, len, to[dim] * inner, at, len, 0])?
+                at += len
+            }
+        }
+        .Sum(a) => return add_up(mut g, v[a], numel_of(t, a), false)?
+        .Activate { a, kind } => {
+            let (number, param) = activation_number(kind)
+            g.device.launch(.Activate, all, [o, v[a].ptr, n, number, bits(param)])?
+        }
+        .Softmax(a) => g.device.launch(.Softmax, n / width_of(t, id), [o, v[a].ptr, width_of(t, id)])?
+        .CausalMask(a) => {
+            let s = shape_of(t, id)
+            g.device.launch(.CausalMask, all, [o, v[a].ptr, n, s[s.len() - 2], s[s.len() - 1]])?
+        }
+        .Mask { a, keep } => {
+            let k = g.numbers([if x { 1u64 } else { 0u64 } for x in keep])?
+            g.device.launch(.Mask, all, [o, v[a].ptr, k.ptr, n])?
+        }
+        .TopK { a, k } => g.device.launch(.TopK, all, [o, v[a].ptr, n, width_of(t, id), k])?
+        .LayerNorm { a, gain, bias, eps } => g.device.launch(.LayerNorm, n / width_of(t, id), [o, v[a].ptr, v[gain].ptr, v[bias].ptr, width_of(t, id), bits(eps)])?
+        .RmsNorm { a, gain, eps } => g.device.launch(.RmsNorm, n / width_of(t, id), [o, v[a].ptr, v[gain].ptr, 0, width_of(t, id), bits(eps)])?
+        .Rotary { a, start, base } => rotate(mut g, .Rotary, out, v[a], shape_of(t, id), start, base, 1.0f32)?
+        .RepeatHeads { a, times } => {
+            let s = shape_of(t, id)
+            g.device.launch(.Repeat, all, [o, v[a].ptr, n, s[2] * s[3], times])?
+        }
+        .Dropout { a, rate, seed } => g.device.launch(.Dropout, all, [o, v[a].ptr, n, seed.to_u64(), torch.dropout_cut(rate).to_u64(), bits(1.0f32 / (1.0f32 - rate))])?
+        .Embedding { table, ids, .. } => {
+            let i = g.numbers(ids)?
+            g.device.launch(.Pick, all, [o, v[table].ptr, i.ptr, n, width_of(t, id)])?
+        }
+        .Scatter { a, ids } => gather(mut g, out, v[a], ids, width_of(t, id))?
+        .CrossEntropy { logits, targets, skip, counted } => {
+            let y = g.numbers(marked_targets(targets, skip))?
+            let losses = g.fresh(targets.len())?
+            g.device.launch(.CrossEntropy, targets.len(), [losses.ptr, v[logits].ptr, y.ptr, width_of(t, logits)])?
+            let total = add_up(mut g, losses, targets.len(), false)?
+            g.device.launch(.Scale, 1, [o, total.ptr, 1, bits(1.0f32 / counted.to_f32())])?
+        }
+    }
+    out
+}
+
+priv fn marked_targets(targets: [u64], skip: Option<u64>) -> Vec<u64> { [if skip == .Some(y) { NO_TARGET } else { y } for y in targets] }
+
+/// The transpose of a `rows x columns` matrix.
+priv fn transposed(mut g: Gpu, b: Buffer, rows: u64, columns: u64) -> Buffer needs { Cu } fails { CudaError } {
+    let out = g.fresh(rows * columns)?
+    g.device.launch(.Transpose, blocks(rows * columns), [out.ptr, b.ptr, rows * columns, rows, 1, columns, 1])?
+    out
+}
+
+priv fn rotate(mut g: Gpu, kernel: Kernel, out: Buffer, a: Buffer, shape: [u64], start: u64, base: f32, sign: f32) needs { Cu } fails { CudaError } {
+    let width = shape[shape.len() - 1]
+    let time = shape[shape.len() - 2]
+    let n = torch.numel(shape)
+    let turn = g.floats(turns(time, width, start, base))?
+    g.device.launch(kernel, blocks(n), [out.ptr, a.ptr, turn.ptr, n, width, time, bits(sign)])?
+}
+
+/// The gradient of `loss` for each node; `NONE` for nodes it doesn't depend on.
+priv fn backward(mut g: Gpu, t: torch.Tape, v: [Buffer], loss: torch.Var) -> Vec<Buffer> needs { Cu } fails { CudaError } {
+    let grads = Vec.filled<Buffer>(v.len(), NONE)
+    grads[loss.id] = g.floats([1.0f32])?
+    let first = t.param_count()
+    for back in first..loss.id + 1 {
+        let id = loss.id - (back - first)
+        if grads[id].ptr != 0 { backward_node(mut g, t, t.ops()[id - first], id, v, mut grads)? }
+    }
+    grads
+}
+
+/// The address of node `id`'s gradient, starting it at zero if this is the first use.
+priv fn grad_of(mut g: Gpu, t: torch.Tape, mut grads: [Buffer], id: u64) -> u64 needs { Cu } fails { CudaError } {
+    if grads[id].ptr == 0 { grads[id] = g.zeros(numel_of(t, id))? }
+    grads[id].ptr
+}
+
+/// Adds `by * d` to the gradient of `id`, whose shape may repeat along `d`.
+priv fn add_repeated(mut g: Gpu, t: torch.Tape, mut grads: [Buffer], id: u64, d: u64, n: u64, by: f32) needs { Cu } fails { CudaError } {
+    let to = grad_of(mut g, t, mut grads, id)?
+    let own = numel_of(t, id)
+    if own == n { g.device.launch(.ScaleAdd, blocks(n), [to, d, n, bits(by)])? } else { g.device.launch(.ColumnsAdd, blocks(own), [to, d, own, n / own, bits(by)])? }
+}
+
+/// Adds to the gradients of node `id`'s inputs.
+priv fn backward_node(mut g: Gpu, t: torch.Tape, op: torch.Op, id: u64, v: [Buffer], mut grads: [Buffer]) needs { Cu } fails { CudaError } {
+    let d = grads[id].ptr
+    let n = numel_of(t, id)
+    let all = blocks(n)
+    match op {
+        .Leaf => {}
+        .Held(_) => {}
+        .Add { a, b } => {
+            add_repeated(mut g, t, mut grads, a, d, n, 1.0f32)?
+            add_repeated(mut g, t, mut grads, b, d, n, 1.0f32)?
+        }
+        .Sub { a, b } => {
+            add_repeated(mut g, t, mut grads, a, d, n, 1.0f32)?
+            add_repeated(mut g, t, mut grads, b, d, n, -1.0f32)?
+        }
+        .Mul { a, b } => {
+            let nb = numel_of(t, b)
+            let ga = grad_of(mut g, t, mut grads, a)?
+            g.device.launch(.MulAdd, all, [ga, d, v[b].ptr, n, nb])?
+            let gb = grad_of(mut g, t, mut grads, b)?
+            g.device.launch(.ColumnsMulAdd, blocks(nb), [gb, d, v[a].ptr, nb, n / nb])?
+        }
+        .Scale { a, by } => add_repeated(mut g, t, mut grads, a, d, n, by)?
+        .Matmul { a, b } => {
+            if torch.mat_dims(shape_of(t, a), shape_of(t, b)) is .Some(s) {
+                let ga = grad_of(mut g, t, mut grads, a)?
+                let size = s.batches * s.k * s.n
+                let flat = g.fresh(size)?
+                g.device.launch(.Transpose, blocks(size), [flat.ptr, v[b].ptr, size, s.k, 1, s.n, 1])?
+                g.device.launch(.MatmulAdd, blocks(s.batches * s.m * s.k), [ga, d, flat.ptr, s.m, s.n, s.k, s.batches])?
+                let gb = grad_of(mut g, t, mut grads, b)?
+                g.device.launch(.MatmulFlippedAdd, blocks(size), [gb, v[a].ptr, d, s.k, s.m, s.n, s.batches])?
+            }
+        }
+        .MatmulT { a, b } => {
+            // `out = a * transpose(b)`, with `a` m x k and `b` classes x k.
+            let classes = shape_of(t, b)[0]
+            let k = shape_of(t, b)[1]
+            let m = numel_of(t, a) / k
+            let ga = grad_of(mut g, t, mut grads, a)?
+            g.device.launch(.MatmulAdd, blocks(m * k), [ga, d, v[b].ptr, m, classes, k, 1])?
+            let gb = grad_of(mut g, t, mut grads, b)?
+            g.device.launch(.MatmulFlippedAdd, blocks(classes * k), [gb, d, v[a].ptr, classes, m, k, 1])?
+        }
+        .Transpose { a, d0, d1 } => {
+            let (rows, between, columns, inner) = swap_sizes(shape_of(t, id), d0, d1)
+            let ga = grad_of(mut g, t, mut grads, a)?
+            g.device.launch(.TransposeAdd, all, [ga, d, n, rows, between, columns, inner])?
+        }
+        .Reshape(a) => add_repeated(mut g, t, mut grads, a, d, n, 1.0f32)?
+        .Slice { a, dim, start } => {
+            let from = shape_of(t, a)
+            let inner = torch.numel(from[dim + 1..from.len()])
+            let len = shape_of(t, id)[dim] * inner
+            let ga = grad_of(mut g, t, mut grads, a)?
+            g.device.launch(.CopyAdd, all, [ga, d, n, len, from[dim] * inner, start * inner, len, 0])?
+        }
+        .Concat { parts, dim } => {
+            let to = shape_of(t, id)
+            let inner = torch.numel(to[dim + 1..to.len()])
+            let at: u64 = 0
+            for p in parts {
+                let len = shape_of(t, p)[dim] * inner
+                let count = numel_of(t, p)
+                let gp = grad_of(mut g, t, mut grads, p)?
+                g.device.launch(.CopyAdd, blocks(count), [gp, d, count, len, len, 0, to[dim] * inner, at])?
+                at += len
+            }
+        }
+        .Sum(a) => {
+            let ga = grad_of(mut g, t, mut grads, a)?
+            g.device.launch(.SpreadAdd, blocks(numel_of(t, a)), [ga, d, numel_of(t, a)])?
+        }
+        .Activate { a, kind } => {
+            let (number, param) = activation_number(kind)
+            let ga = grad_of(mut g, t, mut grads, a)?
+            g.device.launch(.ActivateBack, all, [ga, d, v[a].ptr, v[id].ptr, n, number, bits(param)])?
+        }
+        .Softmax(a) => {
+            let ga = grad_of(mut g, t, mut grads, a)?
+            g.device.launch(.SoftmaxBack, n / width_of(t, id), [ga, d, v[id].ptr, width_of(t, id)])?
+        }
+        .CausalMask(a) => {
+            let ga = grad_of(mut g, t, mut grads, a)?
+            g.device.launch(.MaskBack, all, [ga, d, v[id].ptr, n])?
+        }
+        .Mask { a, .. } => {
+            let ga = grad_of(mut g, t, mut grads, a)?
+            g.device.launch(.MaskBack, all, [ga, d, v[id].ptr, n])?
+        }
+        .TopK { a, .. } => {
+            let ga = grad_of(mut g, t, mut grads, a)?
+            g.device.launch(.MaskBack, all, [ga, d, v[id].ptr, n])?
+        }
+        .LayerNorm { a, gain, bias, eps } => {
+            normalize_back(mut g, t, .LayerNormBack, id, a, gain, eps, v, mut grads)?
+            add_repeated(mut g, t, mut grads, bias, d, n, 1.0f32)?
+        }
+        .RmsNorm { a, gain, eps } => normalize_back(mut g, t, .RmsNormBack, id, a, gain, eps, v, mut grads)?
+        .Rotary { a, start, base } => {
+            let _ = grad_of(mut g, t, mut grads, a)?
+            rotate(mut g, .RotaryAdd, grads[a], grads[id], shape_of(t, id), start, base, -1.0f32)?
+        }
+        .RepeatHeads { a, times } => {
+            let s = shape_of(t, id)
+            let ga = grad_of(mut g, t, mut grads, a)?
+            g.device.launch(.RepeatBack, blocks(n / times), [ga, d, n / times, s[2] * s[3], times])?
+        }
+        .Dropout { a, rate, seed } => {
+            let ga = grad_of(mut g, t, mut grads, a)?
+            g.device.launch(.DropoutAdd, all, [ga, d, n, seed.to_u64(), torch.dropout_cut(rate).to_u64(), bits(1.0f32 / (1.0f32 - rate))])?
+        }
+        .Embedding { table, ids, padding } => {
+            let _ = grad_of(mut g, t, mut grads, table)?
+            gather(mut g, grads[table], grads[id], ids, width_of(t, id), padding)?
+        }
+        .Scatter { a, ids } => {
+            let ga = grad_of(mut g, t, mut grads, a)?
+            let i = g.numbers(ids)?
+            let count = numel_of(t, a)
+            g.device.launch(.PickAdd, blocks(count), [ga, d, i.ptr, count, width_of(t, a)])?
+        }
+        .CrossEntropy { logits, targets, skip, counted } => {
+            let y = g.numbers(marked_targets(targets, skip))?
+            let ga = grad_of(mut g, t, mut grads, logits)?
+            g.device.launch(.CrossEntropyBack, targets.len(), [ga, v[logits].ptr, y.ptr, width_of(t, logits), d, bits(1.0f32 / counted.to_f32())])?
+        }
+    }
+}
+
+/// The gradients of either norm's input and gain.
+priv fn normalize_back(mut g: Gpu, t: torch.Tape, kernel: Kernel, id: u64, a: u64, gain: u64, eps: f32, v: [Buffer], mut grads: [Buffer]) needs { Cu } fails { CudaError } {
+    let n = numel_of(t, id)
+    let width = width_of(t, id)
+    let z = g.fresh(n)?
+    let ga = grad_of(mut g, t, mut grads, a)?
+    g.device.launch(kernel, n / width, [ga, z.ptr, grads[id].ptr, v[a].ptr, v[gain].ptr, width, bits(eps)])?
+    let gg = grad_of(mut g, t, mut grads, gain)?
+    g.device.launch(.ColumnsMulAdd, blocks(width), [gg, grads[id].ptr, z.ptr, width, n / width])?
+}

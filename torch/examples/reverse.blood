@@ -1,0 +1,55 @@
+/// Trains an encoder-decoder Transformer to reverse strings, then tries strings it never saw.
+///
+///     blood run torch.examples.reverse.main
+namespace torch.examples.reverse
+
+/// Tokens 0 to 2 are special, and the letters `a` to `h` follow.
+priv const SPECIAL: torch.data.SpecialTokens = torch.data.SpecialTokens { pad: 0, start: 1, stop: 2 }
+priv const LETTERS: u64 = 8
+priv const LONGEST: u64 = 6
+priv const EPOCHS: u64 = 15
+
+priv fn random_source(mut rng: std.rand.Rng) -> Vec<u64> {
+    let len = 1 + rng.below(LONGEST)
+    let out: Vec<u64> = []
+    for _i in 0..len { out.push(3 + rng.below(LETTERS)) }
+    out
+}
+
+priv fn reversed(xs: [u64]) -> Vec<u64> { [xs[xs.len() - 1 - i] for i in 0..xs.len()] }
+
+priv fn spell(ids: [u64]) -> str {
+    let out = ""
+    for id in ids { out.push_byte(if id < 3 { '?' } else { 'a' + (id - 3).to_u8() }) }
+    out
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError } {
+    let rng = std.rand.seeded(1)
+    let held_out: Vec<Vec<u64>> = [random_source(mut rng) for _i in 0..50]
+    let pairs: Vec<torch.data.Pair> = []
+    while pairs.len() < 2000 {
+        let source = random_source(mut rng)
+        if held_out.contains(source) { continue }
+        let target = reversed(source)
+        pairs.push(torch.data.Pair { source, target })
+    }
+    let params = torch.Params.new()
+    let config = torch.models.TransformerConfig { width: 32, heads: 4, layers: 2, context: LONGEST + 1 }
+    let vocab = 3 + LETTERS
+    let model = torch.models.Seq2Seq.new(mut params, "reverse", vocab, vocab, SPECIAL.pad, config, mut rng)
+    let opt = torch.optim.Adam.new(params, torch.optim.AdamOptions { lr: 0.003f32 })
+    let loader = torch.data.PairLoader.new(move pairs, SPECIAL, torch.data.LoaderOptions { batch_size: 32, shuffle: true })
+    for epoch in 1..=EPOCHS {
+        let last = 0.0f32
+        while loader.next() is .Some(b) { last = model.train_step(mut params, mut opt, b, .Some(1.0f32))? }
+        std.sys.Stdio.write_out("epoch $epoch  loss $last\n")?
+    }
+    let right: u64 = 0
+    for i in 0..held_out.len() {
+        let out = model.generate(params, held_out[i], SPECIAL.start, SPECIAL.stop, LONGEST)?
+        if out == reversed(held_out[i]) { right += 1 }
+        if i < 5 { std.sys.Stdio.write_out("${spell(held_out[i])} -> ${spell(out)}\n")? }
+    }
+    std.sys.Stdio.write_out("$right of ${held_out.len()} unseen strings reversed correctly\n")?
+}

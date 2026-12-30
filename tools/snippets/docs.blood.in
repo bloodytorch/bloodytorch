@@ -1,0 +1,225 @@
+/// The Blood examples of the Markdown files, each where the names it uses are defined.
+/// Read by tools/snippets/check.py; see there. Only built, never run.
+namespace torch.examples.docs_snippets
+
+priv fn migrating_1(mut params: torch.Params, mut rng: std.rand.Rng, options: torch.nn.TransformerOptions) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> MIGRATING.md#1
+    let model = torch.nn.Transformer.new(mut params, "transformer", mut rng, options)
+    torch.io.load_with_layout(mut params, "transformer.safetensors", .OutputsInputs)?
+    // <<<
+}
+
+priv fn migrating_2(mut params: torch.Params) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> MIGRATING.md#2
+    torch.io.load_old(mut params, "old.safetensors")?
+    torch.io.save(params, "new.safetensors")?
+    // <<<
+}
+
+priv fn torch_1() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> torch/README.md#1
+    let params = torch.Params.new()
+    let w = params.add("w", torch.Tensor.from_vec([2, 1], [0.5f32, -1.0f32])?)
+    let t = params.tape()
+    let x = t.leaf(torch.Tensor.from_vec([1, 2], [3.0f32, 4.0f32])?)
+    let y = t.matmul(x, w)?
+    let loss = t.sum(y)
+    t.backward(loss)?
+    assert t.value(loss).data[0] == -2.5f32
+    assert t.grad(w).to_vec() == [3.0f32, 4.0f32]
+    // <<<
+}
+
+priv fn torch_2() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> torch/README.md#2
+    let t = torch.Tape.new()
+    let column = t.leaf(torch.Tensor.from_vec([2, 1], [10.0f32, 20.0f32])?)
+    let row = t.leaf(torch.Tensor.from_vec([3], [1.0f32, 2.0f32, 3.0f32])?)
+    let table = t.add(column, row)?
+    assert t.value(table).data == [11.0f32, 12.0f32, 13.0f32, 21.0f32, 22.0f32, 23.0f32]
+    let totals = t.sum_dims(table, [-1])?
+    assert t.value(totals).data == [36.0f32, 66.0f32]
+    // <<<
+}
+
+priv fn data_1() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> torch/data/README.md#1
+    let options = torch.data.LoaderOptions { batch_size: 2, shuffle: true, seed: 7 }
+    let loader = torch.data.WindowLoader.new([i for i in 0..100], 8, 8, options)
+    let windows: u64 = 0
+    while loader.next() is .Some(b) {
+        // b.ids and b.targets each hold b.batch windows of 8 tokens, laid end to end.
+        windows += b.batch
+    }
+    assert windows == loader.len()
+    // <<<
+}
+
+priv fn data_2() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm, std.tasks.Cancelled } {
+    // >>> torch/data/README.md#2
+    let loader = torch.data.WindowLoader.new([i for i in 0..100], 8, 1, torch.data.LoaderOptions { batch_size: 4 })
+    let seen: u64 = 0
+    provide { std.tasks.PoolTasks } {
+        loader.each_batch(2) { move b =>
+            seen += b.batch
+            .Ok(())
+        }?
+    }
+    assert seen == loader.len()
+    // <<<
+}
+
+priv fn hub_1() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> torch/hub/README.md#1
+    let m = torch.hub.Pretrained.load("gpt2")?
+    let rng = std.rand.seeded(0)
+    let ids: Vec<u64> = [464, 3290]
+    m.model.generate(m.params, mut ids, 40, m.config.context, 0.0f32, mut rng)?
+    // <<<
+}
+
+priv fn hub_2() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> torch/hub/README.md#2
+    let m = torch.hub.Pretrained.load_gguf("SmolLM2-360M-Instruct-Q4_K_M.gguf")?
+    let vocab = torch.hub.GgufVocab.load("SmolLM2-360M-Instruct-Q4_K_M.gguf")?
+    // <<<
+}
+
+priv fn io_1() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> torch/io/README.md#1
+    let params = torch.Params.new()
+    params.add("w", torch.Tensor.full([2], 1.5f32))
+    torch.io.save(params, "model.safetensors")?
+
+    let restored = torch.Params.new()
+    restored.add("w", torch.Tensor.zeros([2]))
+    torch.io.load(mut restored, "model.safetensors")?
+    assert restored.value(0).data == [1.5f32, 1.5f32]
+    // <<<
+}
+
+priv fn io_2() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> torch/io/README.md#2
+    let files = torch.io.WeightFiles.open(["model.safetensors"])?
+    for t in files.tensors() { std.sys.Stdio.eprintln("${t.name}: ${t.dtype} ${t.shape}") }
+    let w = files.read("w")?
+    // <<<
+}
+
+priv fn nn_1() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> torch/models/README.md#1
+    let rng = std.rand.seeded(1)
+    let params = torch.Params.new()
+    let config = torch.models.TransformerConfig { width: 16, heads: 2, layers: 1, context: 8 }
+    let body = torch.models.Decoder.new(mut params, "decoder", config, mut rng)
+    let model = torch.models.LanguageModel.new<torch.models.Decoder>(mut params, 5, 16, move body, mut rng)
+    let opt = torch.optim.Adam.new(params, torch.optim.AdamOptions { lr: 0.02f32 })
+    // One sequence of four tokens, and the token that follows each.
+    let loss = model.train_step(mut params, mut opt, [0, 1, 2, 3], [1, 2, 3, 4], 1, .Some(1.0f32))?
+    assert loss > 0.0f32
+    let ids: Vec<u64> = [0]
+    model.generate(params, mut ids, 4, config.context, 0.0f32, mut rng)?
+    assert ids.len() == 5
+    // <<<
+}
+
+priv fn nn_2() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> torch/nn/README.md#1
+    let p = torch.Params.new()
+    let rng = std.rand.seeded(1)
+    let linear = torch.nn.Linear.new(mut p, "linear", 8, 4, mut rng)              // bias = true
+    let norm = torch.nn.LayerNorm.new(mut p, "norm", [4])                          // eps = 1e-5, elementwise_affine = true, bias = true
+    let rms = torch.nn.RMSNorm.new(mut p, "rms", [4])                              // eps = 1.1920929e-7, elementwise_affine = true
+    let words = torch.nn.Embedding.new(mut p, "words", 100, 8, mut rng, .Some(0))  // padding_idx, else .None
+    let drop = torch.nn.Dropout.new()                                              // rate = 0.5
+    let t = p.tape()
+    let x = words.forward(mut t, [5, 0, 7, 0], .Some([2, 2]))?
+    let h = linear.forward(mut t, x)?
+    let n = norm.forward(mut t, h)?
+    let y = drop.forward(mut t, n)?
+    assert t.shape(y).to_vec() == [2, 2, 4]
+    // <<<
+}
+
+priv fn nn_3() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> torch/nn/README.md#2
+    let p = torch.Params.new()
+    let rng = std.rand.seeded(1)
+    let options = torch.nn.LSTMOptions { batch_first: true, bidirectional: true }  // also bias = true, dropout = 0
+    let lstm = torch.nn.LSTM.new(mut p, "lstm", 8, 16, 2, mut rng, options)
+    let t = p.tape()
+    let x = t.leaf(torch.Tensor.randn([4, 10, 8], 1.0f32, mut rng))
+    let (y, (h, c)) = lstm.forward(mut t, x)?                                     // starts from zeros
+    assert t.shape(y).to_vec() == [4, 10, 32] && t.shape(h).to_vec() == [4, 4, 16]
+    let (_z, _last) = lstm.forward(mut t, x, .Some((h, c)))?                      // or from states
+    // <<<
+}
+
+priv fn nn_4() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> torch/models/README.md#2
+    let llama = torch.models.TransformerConfig {
+        width: 64, heads: 4, layers: 2, context: 128
+        positions: .Rotary(10000.0f32), kv_heads: .Some(2), norm_kind: .Rms
+        gated: true, bias: false, activation: .Silu
+    }
+    assert llama.is_valid()
+    // <<<
+}
+
+priv fn optim_1() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> torch/optim/README.md#1
+    let params = torch.Params.new()
+    let w = params.add("w", torch.Tensor.full([2], 1.0f32))
+    // Create the optimizer after every parameter has been added.
+    let opt = torch.optim.Adam.new(params, torch.optim.AdamOptions { lr: 0.1f32 })
+    for _step in 0..100 {
+        let t = params.tape()
+        let squares = t.mul(w, w)?
+        let loss = t.sum(squares)
+        t.backward(loss)?
+        let grads = torch.Tape.into_param_grads(move t)
+        // Optional: at most a joint norm of 1.
+        torch.optim.clip_grad_norm_(mut grads, 1.0f32, torch.optim.ClipOptions {})?
+        opt.step(mut params, grads)
+    }
+    assert params.value(0).data[0].abs() < 0.1f32
+    // <<<
+}
+
+priv fn text_1() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> torch/text/README.md#1
+    let tokenizer = torch.text.Tokenizer.load("gpt2/tokenizer.json")?
+    let ids = tokenizer.encode("Hello world")
+    let text = tokenizer.decode(ids)
+    // <<<
+}
+
+priv fn nn_attention() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm, std.tasks.Cancelled } {
+    // >>> torch/nn/README.md#3
+    let p = torch.Params.new()
+    let rng = std.rand.seeded(1)
+    let attn = torch.nn.MultiheadAttention.new(mut p, "attn", 16, 4, mut rng)  // dropout = 0, bias = true, batch_first = false
+    let t = p.tape()
+    let x = t.leaf(torch.Tensor.randn([10, 2, 16], 1.0f32, mut rng))          // [time, batch, embed_dim]
+    let causal = torch.nn.Transformer.generate_square_subsequent_mask(10)
+    let (y, weights) = attn.forward(mut t, x, x, x, torch.nn.AttentionOptions { attn_mask: .Add { values: causal } })?
+    assert t.shape(y).to_vec() == [10, 2, 16] && weights.is_some()               // averaged over heads: [2, 10, 10]
+    // <<<
+}
+
+priv fn nn_transformer() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm, std.tasks.Cancelled } {
+    // >>> torch/nn/README.md#4
+    let p = torch.Params.new()
+    let rng = std.rand.seeded(1)
+    let layer = torch.nn.TransformerLayerOptions { dim_feedforward: 64 }             // ReLU, dropout 0.1, norm_first = false
+    let options = torch.nn.TransformerOptions { d_model: 16, nhead: 4, num_encoder_layers: 2, num_decoder_layers: 2, layer }
+    let model = torch.nn.Transformer.new(mut p, "transformer", mut rng, options)    // every matrix Xavier uniform
+    let t = p.training_tape(0)
+    let src = t.leaf(torch.Tensor.randn([7, 2, 16], 1.0f32, mut rng))              // [time, batch, d_model]
+    let tgt = t.leaf(torch.Tensor.randn([5, 2, 16], 1.0f32, mut rng))
+    let causal = torch.nn.SequenceMasks { mask: .Add { values: torch.nn.Transformer.generate_square_subsequent_mask(5) } }
+    let padding = torch.nn.SequenceMasks { key_padding_mask: [false, false, false, false, false, true, true, false, false, false, false, false, false, false] }
+    let y = model.forward(mut t, src, tgt, padding, causal, padding)?             // source, target and memory masks
+    assert t.shape(y).to_vec() == [5, 2, 16]
+    // <<<
+}

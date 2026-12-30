@@ -1,0 +1,259 @@
+// Kernel: 8-lane exp, tanh, erfc and logistic, and the loops that run them over whole slices.
+// Reference: std.f32.exp, std.f32.tanh, std.f32.erfc and the scalar Activation.apply
+// Test: torch/lanes_tests.blood#exp8 stays within 4 ulps of std.f32.exp and keeps its special values
+namespace torch
+
+priv const LANES: u64 = 8
+
+/// `x` in all 8 lanes.
+@inline(always)
+priv fn splat8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// `1.5 * 2^23`: adding it to a float below `2^22` in size rounds that float to an integer, which
+/// then sits in the low bits of the sum.
+priv const ROUNDER: f32 = 12582912.0f32
+/// The bits of `ROUNDER`, less the exponent bias 127.
+priv const ROUNDER_BITS_LESS_BIAS: u32 = 0x4B3F_FF81u32
+priv const LOG2E: f32 = 1.44269504f32
+/// `ln 2` split in two, so that `n * LN2_HI` is exact for every `n` that `exp8` uses.
+priv const LN2_HI: f32 = 0.693359375f32
+priv const LN2_LO: f32 = -0.000212194440f32
+/// Below this, `e^x` is below the smallest normal `f32`, and `exp8` returns 0.
+priv const EXP_LOW: f32 = -87.336544f32
+/// Above this, `e^x` overflows to infinity. `exp8` clamps a little higher, so the overflow happens.
+priv const EXP_HIGH: f32 = 89.0f32
+
+/// Reads `xs[at..at + 8]`, or what is left of it, filling the missing lanes with `pad`.
+@inline(always)
+priv fn load_padded(xs: [f32], at: u64, pad: f32) -> simd<f32, 8> requires at <= xs.len() {
+    if at + LANES <= xs.len() { return std.simd.f32x8.load_slice(xs, at) }
+    let lanes: [f32; 8] = [pad; 8]
+    for i in 0..xs.len() - at { lanes[i] = xs[at + i] }
+    std.simd.f32x8.from_array(lanes)
+}
+
+/// Writes the lanes of `v` to `out[at..]`, as many as fit, at most 8.
+@inline(always)
+priv fn store_partial(v: simd<f32, 8>, mut out: [f32], at: u64) requires at <= out.len() {
+    if at + LANES <= out.len() {
+        std.simd.f32x8.store_slice(v, mut out, at)
+        return
+    }
+    let lanes = std.simd.f32x8.to_array(v)
+    for i in 0..out.len() - at { out[at + i] = lanes[i] }
+}
+
+/// `out[i] = f(src[i])`, 8 at a time. The last values, fewer than 8, go through `f` padded with 0,
+/// so a value gets the same result wherever it is in the slice.
+@inline(always)
+priv fn map_lanes(src: [f32], mut out: [f32], f: (simd<f32, 8>) -> simd<f32, 8>) requires src.len() == out.len() {
+    let i: u64 = 0
+    while i < src.len() {
+        store_partial(f(load_padded(src, i, 0.0f32)), mut out, i)
+        i += LANES
+    }
+}
+
+/// `out[i] = f(a[i], b[i])`, 8 at a time, padded like `map_lanes`.
+@inline(always)
+priv fn zip_lanes(a: [f32], b: [f32], mut out: [f32], f: (simd<f32, 8>, simd<f32, 8>) -> simd<f32, 8>) requires a.len() == out.len() && b.len() == out.len() {
+    let i: u64 = 0
+    while i < a.len() {
+        store_partial(f(load_padded(a, i, 0.0f32), load_padded(b, i, 0.0f32)), mut out, i)
+        i += LANES
+    }
+}
+
+/// `out[i] += g[i] * slope(x[i], y[i])`, 8 at a time, padded like `map_lanes`.
+@inline(always)
+priv fn add_slope_lanes(x: [f32], y: [f32], g: [f32], mut out: [f32], slope: (simd<f32, 8>, simd<f32, 8>) -> simd<f32, 8>) requires x.len() == out.len() && y.len() == out.len() && g.len() == out.len() {
+    let i: u64 = 0
+    while i < out.len() {
+        let s = slope(load_padded(x, i, 0.0f32), load_padded(y, i, 0.0f32))
+        store_partial(std.simd.f32x8.fma(load_padded(g, i, 0.0f32), s, load_padded(out, i, 0.0f32)), mut out, i)
+        i += LANES
+    }
+}
+
+/// `out[i] += x[i] * y[i]`, with one rounding each.
+priv fn add_product(x: [f32], y: [f32], mut out: [f32]) requires x.len() == out.len() && y.len() == out.len() {
+    let n = out.len()
+    let i: u64 = 0
+    while i + LANES <= n {
+        let r = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i), std.simd.f32x8.load_slice(out, i))
+        std.simd.f32x8.store_slice(r, mut out, i)
+        i += LANES
+    }
+    while i < n {
+        out[i] = std.f32.fma(x[i], y[i], out[i])
+        i += 1
+    }
+}
+
+/// The sum of `xs`, added in 8 running sums.
+priv fn lane_sum(xs: [f32]) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0
+    while i < xs.len() {
+        acc = acc + load_padded(xs, i, 0.0f32)
+        i += LANES
+    }
+    std.simd.f32x8.reduce_add(acc)
+}
+
+/// The sum of `(x - mean)^2` over `xs`, added in 8 running sums.
+priv fn lane_squares_about(xs: [f32], mean: f32) -> f32 {
+    let m = std.simd.f32x8.splat(mean)
+    let acc = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0
+    while i < xs.len() {
+        // Padding with the mean adds nothing.
+        let d = load_padded(xs, i, mean) - m
+        acc = std.simd.f32x8.fma(d, d, acc)
+        i += LANES
+    }
+    std.simd.f32x8.reduce_add(acc)
+}
+
+/// The largest of `xs`, or minus infinity if it is empty. A NaN may or may not win; callers that
+/// care see it again through `x - top`.
+priv fn lane_max(xs: [f32]) -> f32 {
+    let acc = std.simd.f32x8.splat(-std.f32.INFINITY)
+    let i: u64 = 0
+    while i < xs.len() {
+        acc = std.simd.f32x8.max(acc, load_padded(xs, i, -std.f32.INFINITY))
+        i += LANES
+    }
+    std.simd.f32x8.reduce_max(acc)
+}
+
+/// The sum of `e^(x - top)` over `xs`.
+priv fn lane_exp_sum(xs: [f32], top: f32) -> f32 {
+    let t = splat8(top)
+    let acc = splat8(0.0f32)
+    let i: u64 = 0
+    while i < xs.len() {
+        // Minus infinity pads with e^-inf = 0, unless `top` is minus infinity too: then the row
+        // holds nothing else, and its NaN is right.
+        acc = acc + exp8(load_padded(xs, i, -std.f32.INFINITY) - t)
+        i += LANES
+    }
+    std.simd.f32x8.reduce_add(acc)
+}
+
+/// Replaces each `x` in `xs` with `e^(x - top)`, and returns their sum.
+priv fn lane_exp_in_place(mut xs: [f32], top: f32) -> f32 {
+    let t = splat8(top)
+    let acc = splat8(0.0f32)
+    let i: u64 = 0
+    while i < xs.len() {
+        let e = exp8(load_padded(xs, i, -std.f32.INFINITY) - t)
+        store_partial(e, mut xs, i)
+        acc = acc + e
+        i += LANES
+    }
+    std.simd.f32x8.reduce_add(acc)
+}
+
+/// The 32 bits of each lane, as floats.
+@inline(always)
+priv fn bits_to_f8(v: simd<u32, 8>) -> simd<f32, 8> {
+    let bytes: [u8; 32] = [0u8; 32]
+    std.simd.u32x8.store(v, mut bytes, 0)
+    std.simd.f32x8.load(bytes, 0)
+}
+
+/// The 32 bits of each lane.
+@inline(always)
+priv fn f8_to_bits(v: simd<f32, 8>) -> simd<u32, 8> {
+    let bytes: [u8; 32] = [0u8; 32]
+    std.simd.f32x8.store(v, mut bytes, 0)
+    std.simd.u32x8.load(bytes, 0)
+}
+
+/// `p(x) = c[0] + c[1] x + ... `, by Horner's rule.
+@inline(always)
+priv fn horner(x: simd<f32, 8>, c: [f32]) -> simd<f32, 8> requires c.len() > 0 {
+    let r = std.simd.f32x8.splat(c[c.len() - 1])
+    for k in 1..c.len() { r = std.simd.f32x8.fma(r, x, std.simd.f32x8.splat(c[c.len() - 1 - k])) }
+    r
+}
+
+/// `e^x` in each lane, within 4 ulps of `std.f32.exp` for `x` from -87.3 up.
+///
+/// `exp(+inf)` is `+inf`, `exp(-inf)` is 0, NaN stays NaN, and `exp(±0)` is 1. Unlike
+/// `std.f32.exp`, results below the smallest normal `f32` (`x < -87.336544`) are 0, not subnormal.
+/// The method is Cephes' `expf`: `x = n ln2 + r` with `|r| <= ln2 / 2`, a degree-7 polynomial for
+/// `e^r`, and `2^n` built in the exponent bits.
+@inline(always)
+priv fn exp8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let c = std.simd.f32x8.max(std.simd.f32x8.min(x, std.simd.f32x8.splat(EXP_HIGH)), std.simd.f32x8.splat(EXP_LOW))
+    let t = std.simd.f32x8.fma(c, std.simd.f32x8.splat(LOG2E), std.simd.f32x8.splat(ROUNDER))
+    let n = t - std.simd.f32x8.splat(ROUNDER)
+    let r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(-LN2_HI), c)
+    r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(-LN2_LO), r)
+    let p = horner(r, [5.0000001201e-1f32, 1.6666665459e-1f32, 4.1665795894e-2f32, 8.3334519073e-3f32, 1.3981999507e-3f32, 1.9875691500e-4f32])
+    p = std.simd.f32x8.fma(p, r * r, r) + std.simd.f32x8.splat(1.0f32)
+    // 2^128 has no exponent bits: scale by 2^127 and double `p` instead.
+    let capped = std.simd.f32x8.min(n, std.simd.f32x8.splat(127.0f32))
+    p = std.simd.f32x8.fma(p, n - capped, p)
+    let biased = std.simd.u32x8.wrapping_sub(f8_to_bits(capped + std.simd.f32x8.splat(ROUNDER)), std.simd.u32x8.splat(ROUNDER_BITS_LESS_BIAS))
+    // `biased` is below 256, so rotating it is shifting it into the exponent.
+    let y = p * bits_to_f8(std.simd.u32x8.rotate_left(biased, 23))
+    y = std.simd.f32x8.select(x < std.simd.f32x8.splat(EXP_LOW), std.simd.f32x8.splat(0.0f32), y)
+    std.simd.f32x8.select(x == x, y, x)
+}
+
+/// `1 / (1 + e^-x)` in each lane.
+@inline(always)
+priv fn logistic8(x: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.splat(1.0f32) / (std.simd.f32x8.splat(1.0f32) + exp8(-x)) }
+
+/// `tanh x` in each lane, within 4 ulps of `std.f32.tanh`: Cephes' `tanhf`, an odd polynomial
+/// below 0.625 in size and `1 - 2 / (e^2|x| + 1)` above. Infinities give ±1, NaN stays NaN.
+@inline(always)
+priv fn tanh8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let one = std.simd.f32x8.splat(1.0f32)
+    let negative = x < zero
+    let ax = std.simd.f32x8.select(negative, -x, x)
+    let big = one - std.simd.f32x8.splat(2.0f32) / (exp8(ax + ax) + one)
+    big = std.simd.f32x8.select(negative, -big, big)
+    let z = x * x
+    let p = horner(z, [-3.33332819422e-1f32, 1.33314422036e-1f32, -5.37397155531e-2f32, 2.06390887954e-2f32, -5.70498872745e-3f32])
+    let small = std.simd.f32x8.fma(p * z, x, x)
+    std.simd.f32x8.select(ax > std.simd.f32x8.splat(0.625f32), big, small)
+}
+
+/// `erfc z = 1 - erf z` in each lane, within 4e-7 of `std.f32.erfc` in absolute terms: Abramowitz
+/// and Stegun 7.1.26. `erfc(+inf)` is 0, `erfc(-inf)` is 2, NaN stays NaN.
+@inline(always)
+priv fn erfc8(z: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let one = std.simd.f32x8.splat(1.0f32)
+    let negative = z < zero
+    let az = std.simd.f32x8.select(negative, -z, z)
+    let t = one / std.simd.f32x8.fma(az, std.simd.f32x8.splat(0.3275911f32), one)
+    let p = horner(t, [0.254829592f32, -0.284496736f32, 1.421413741f32, -1.453152027f32, 1.061405429f32])
+    let q = t * p * exp8(-(az * az))
+    std.simd.f32x8.select(negative, std.simd.f32x8.splat(2.0f32) - q, q)
+}
+
+/// `dropout_keeps(seed, at + i, cut)` for the 8 lanes `i`, with the same hash bit for bit.
+@inline(always) @overflow(wrap)
+priv fn dropout_keeps8(seed: u32, at: u64, cut: u32) -> simd<bool, 8> {
+    let i = std.simd.u32x8.splat(at.to_u32()) + std.simd.u32x8.from_array([0u32, 1, 2, 3, 4, 5, 6, 7])
+    let h = (i * std.simd.u32x8.splat(0x9e37_79b1u32)) ^ std.simd.u32x8.splat(seed)
+    h = (h ^ (h >> std.simd.u32x8.splat(16u32))) * std.simd.u32x8.splat(0x85eb_ca6bu32)
+    h = (h ^ (h >> std.simd.u32x8.splat(13u32))) * std.simd.u32x8.splat(0xc2b2_ae35u32)
+    (h ^ (h >> std.simd.u32x8.splat(16u32))) >= std.simd.u32x8.splat(cut)
+}
+
+/// `xs[i] += c` for every `i`.
+priv fn add_constant(c: f32, mut xs: [f32]) {
+    let v = splat8(c)
+    let i: u64 = 0
+    while i < xs.len() {
+        store_partial(load_padded(xs, i, 0.0f32) + v, mut xs, i)
+        i += LANES
+    }
+}

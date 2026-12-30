@@ -1,0 +1,160 @@
+namespace torch.nn
+
+/// The bytes that two hexadecimal digits each stand for.
+priv fn unhex(s: str) -> Vec<u8> { [hex_digit(s.byte(2 * i)) * 16 + hex_digit(s.byte(2 * i + 1)) for i in 0..s.len() / 2] }
+
+priv fn hex_digit(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
+
+priv fn largest(xs: [f32]) -> f32 {
+    let m = 0.0f32
+    for x in xs { m = std.f32.max(m, x.abs()) }
+    m
+}
+
+/// Whether two lists differ by at most `1e-5`, relative to values above 1, with NaN where the other
+/// has NaN.
+priv fn close_to(got: [f32], want: [f32]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if want[i].is_nan() { if !got[i].is_nan() { return false } } else if !((got[i] - want[i]).abs() <= 0.00001f32 * (1.0f32 + want[i].abs())) { return false }
+    }
+    true
+}
+
+priv fn leaf_of(mut t: torch.Tape, a: Array) -> torch.Var fails { torch.ShapeError } { t.leaf(torch.Tensor.from_vec(a.shape, a.data.clone())?) }
+
+/// `sum(result * upstream)` over all results.
+priv fn weighted_sum(mut t: torch.Tape, results: [torch.Var], upstream: [Array]) -> torch.Var fails { torch.ShapeError } {
+    let loss = t.leaf(torch.Tensor.zeros([]))
+    for i in 0..results.len() {
+        let w = leaf_of(mut t, upstream[i])?
+        let part = t.mul(results[i], w)?
+        let total = t.sum(part)
+        loss = t.add(loss, total)?
+    }
+    loss
+}
+
+/// The parameter called `name`.
+priv fn param_named(p: torch.Params, name: str) -> Option<torch.Var> {
+    for i in 0..p.len() { if p.name(i) == name { return .Some(torch.Var { id: i }) } }
+    .None
+}
+
+/// What is wrong with the first part of the case that differs from PyTorch, or `None`: the names,
+/// loading the weights PyTorch saved, the output, the weights, and every gradient.
+priv fn attention_mismatch(c: AttentionCase) -> Option<str> fails { torch.ShapeError, torch.io.CheckpointError } {
+    let p = torch.Params.new()
+    let rng = std.rand.seeded(1)
+    let options = MultiheadAttentionOptions { bias: c.bias, batch_first: c.batch_first, kdim: if c.kdim == c.embed { .None } else { .Some(c.kdim) }, vdim: if c.vdim == c.embed { .None } else { .Some(c.vdim) } }
+    let m = MultiheadAttention.new(mut p, "attn", c.embed, c.heads, mut rng, options)
+    if [p.name(i).to_owned() for i in 0..p.len()] != c.names { return .Some("${c.name}: names") }
+    torch.io.load_bytes_with_layout(mut p, unhex(c.file), .OutputsInputs)?
+    let t = p.training_tape(1)
+    let inputs = [leaf_of(mut t, a)? for a in c.inputs]
+    let q = inputs[0]
+    let k = if c.same == "self" { q } else { inputs[1] }
+    let v = if c.same == "separate" { inputs[2] } else { k }
+    let attn_mask: AttnMask = .None
+    if c.mask == "hide" { attn_mask = .Hide { shape: c.mask_shape.clone(), hide: c.mask_hide.clone() } }
+    if c.mask == "add" { attn_mask = .Add { values: torch.Tensor.from_vec(c.mask_shape, c.mask_add.clone())? } }
+    let call = AttentionOptions { key_padding_mask: c.key_padding_mask.clone(), need_weights: c.need_weights, attn_mask, average_attn_weights: c.average }
+    let (out, weights) = m.forward(mut t, q, k, v, call)?
+    let results: Vec<torch.Var> = [out]
+    if weights is .Some(w) { results.push(w) }
+    if results.len() != c.results.len() { return .Some("${c.name}: ${results.len()} results") }
+    for i in 0..results.len() {
+        let got = t.value(results[i])
+        if got.shape != c.results[i].shape || !close_to(got.data, c.results[i].data) { return .Some("${c.name}: result $i is ${got.shape} ${got.data}, want ${c.results[i].shape} ${c.results[i].data}") }
+    }
+    if c.grads.is_empty() { return .None }
+    let loss = weighted_sum(mut t, results, c.upstream)?
+    t.backward(loss)?
+    let vars = [torch.Var { id: i } for i in 0..p.len()]
+    vars.append_copy(inputs)
+    for i in 0..vars.len() {
+        let got = t.grad(vars[i])
+        let want = c.grads[i]
+        // A gradient that PyTorch gives as zeros is empty here when nothing depends on it.
+        let zeros = got.is_empty() && largest(want) == 0.0f32
+        if !zeros && !close_to(got, want) { return .Some("${c.name}: gradient $i is ${got.to_vec()}, want $want") }
+    }
+    .None
+}
+
+test "multi-head attention loads PyTorch's weights and gives its outputs, weights and gradients, with every option and mask" {
+    let cases = attention_cases()
+    assert cases.len() >= 14
+    for c in cases {
+        let wrong = attention_mismatch(c)?
+        if wrong is .Some(why) { dbg(why.clone()) }
+        assert wrong.is_none()
+    }
+}
+
+test "multi-head attention has PyTorch's names and starting values" {
+    let rng = std.rand.seeded(3)
+    let p = torch.Params.new()
+    let _ = MultiheadAttention.new(mut p, "a", 64, 4, mut rng)
+    assert [p.name(i).to_owned() for i in 0..p.len()] == ["a.in_proj_weight", "a.in_proj_bias", "a.out_proj.weight", "a.out_proj.bias"]
+    assert p.value(0).shape == [192, 64] && p.value(2).shape == [64, 64]
+    // Xavier uniform over the whole `[3 * 64, 64]`, and `Linear`'s bound for the output map.
+    let xavier = (6.0f32 / 256.0f32).sqrt()
+    assert largest(p.value(0).data) <= xavier && largest(p.value(0).data) > 0.95f32 * xavier
+    assert largest(p.value(2).data) <= 0.125f32 && largest(p.value(2).data) > 0.95f32 * 0.125f32
+    assert largest(p.value(1).data) == 0.0f32 && largest(p.value(3).data) == 0.0f32
+    assert p.is_linear(0) && p.is_linear(2)
+    let q = torch.Params.new()
+    let _ = MultiheadAttention.new(mut q, "a", 4, 2, mut rng, MultiheadAttentionOptions { kdim: .Some(3), bias: false })
+    assert [q.name(i).to_owned() for i in 0..q.len()] == ["a.q_proj_weight", "a.k_proj_weight", "a.v_proj_weight", "a.out_proj.weight"]
+    assert q.value(1).shape == [4, 3] && q.value(2).shape == [4, 4]
+    assert MultiheadAttentionOptions {} == MultiheadAttentionOptions { dropout: 0.0f32, bias: true, kdim: .None, vdim: .None, batch_first: false }
+}
+
+test "a query that sees no key gets NaN with the weights, and only the output bias without" {
+    let rng = std.rand.seeded(5)
+    let p = torch.Params.new()
+    let m = MultiheadAttention.new(mut p, "a", 4, 2, mut rng)
+    let bias = p.data_mut(3)
+    for i in 0..4 { bias[i] = i.to_f32() + 1.0f32 }
+    let t = p.tape()
+    let x = t.leaf(torch.Tensor.randn([3, 2, 4], 1.0f32, mut rng))
+    // The second sequence keeps its keys; the first has none.
+    let padding: Vec<bool> = [true, true, true, false, true, false]
+    let (with_weights, w) = m.forward(mut t, x, x, x, AttentionOptions { key_padding_mask: padding.clone() })?
+    let (without, none) = m.forward(mut t, x, x, x, AttentionOptions { key_padding_mask: padding.clone(), need_weights: false })?
+    assert none.is_none()
+    let a = t.value(with_weights).data
+    let b = t.value(without).data
+    for time in 0..3 {
+        for i in 0..4 {
+            assert a[time * 8 + i].is_nan() && b[time * 8 + i] == i.to_f32() + 1.0f32
+            assert !a[time * 8 + 4 + i].is_nan() && (a[time * 8 + 4 + i] - b[time * 8 + 4 + i]).abs() < 0.000001f32
+        }
+    }
+    let .Some(weights) = w else { fail torch.ShapeError.Invalid { op: "weights", shape: [] } }
+    assert t.shape(weights).to_vec() == [2, 3, 3] && t.value(weights).data[0].is_nan()
+    // Without the weights the gradient is finite, and the first sequence gets none.
+    let loss = t.sum(without)
+    t.backward(loss)?
+    let g = t.grad(x)
+    for time in 0..3 { for i in 0..4 { assert g[time * 8 + i] == 0.0f32 && g[time * 8 + 4 + i].is_finite() } }
+}
+
+test "multi-head attention refuses shapes and masks that PyTorch refuses" {
+    let rng = std.rand.seeded(5)
+    let p = torch.Params.new()
+    let m = MultiheadAttention.new(mut p, "a", 4, 2, mut rng)
+    let t = p.tape()
+    let x = t.leaf(torch.Tensor.zeros([3, 2, 4]))
+    let narrow = t.leaf(torch.Tensor.zeros([3, 2, 5]))
+    let other_batch = t.leaf(torch.Tensor.zeros([3, 1, 4]))
+    let flat = t.leaf(torch.Tensor.zeros([4]))
+    assert (try m.forward(mut t, x, narrow, narrow)).is_err()
+    assert (try m.forward(mut t, x, other_batch, other_batch)).is_err()
+    assert (try m.forward(mut t, flat, flat, flat)).is_err()
+    assert (try m.forward(mut t, x, x, x, AttentionOptions { key_padding_mask: [true, false] })).is_err()
+    assert (try m.forward(mut t, x, x, x, AttentionOptions { attn_mask: .Hide { shape: [3, 2], hide: [false, false, false, false, false, false] } })).is_err()
+    assert (try m.forward(mut t, x, x, x, AttentionOptions { attn_mask: .Add { values: torch.Tensor.zeros([2, 3, 3]) } })).is_err()
+    assert (try m.forward(mut t, x, x, x, AttentionOptions { attn_mask: .Add { values: torch.Tensor.zeros([4, 3, 3]) } })).is_ok()
+}

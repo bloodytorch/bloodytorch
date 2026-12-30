@@ -1,0 +1,141 @@
+/// The Blood examples of bloodytorch.github.io, each where the names it uses are defined.
+/// Read by tools/snippets/check.py --site; see there. Only built, never run.
+namespace torch.cuda.examples.site_snippets
+
+priv fn tape(mut params: torch.Params, w: torch.Var, mut opt: torch.optim.Adam) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> site:index.html#1
+    let t = params.tape()
+    let x = t.leaf(torch.Tensor.from_vec([1, 2], [3.0f32, 4.0f32])?)
+    let y = t.matmul(x, w)?
+    let squares = t.mul(y, y)?
+    let loss = t.sum(squares)
+    t.backward(loss)?
+    let grads = torch.Tape.into_param_grads(move t)
+    opt.step(mut params, grads)
+    // <<<
+}
+
+priv fn decoder(mut params: torch.Params, config: torch.models.TransformerConfig, mut rng: std.rand.Rng, ids: [u64], next: [u64], mut out: Vec<u64>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> site:index.html#2
+    let body = torch.models.Decoder.new(mut params, "body", config, mut rng)
+    let model = torch.models.LanguageModel.new<torch.models.Decoder>(mut params, 5, 16, move body, mut rng)
+    let opt = torch.optim.Adam.new(params, torch.optim.AdamOptions { lr: 0.02f32 })
+    for _step in 0..80 {
+        model.train_step(mut params, mut opt, ids, next, 1, .Some(1.0f32))?
+    }
+    model.generate(params, mut out, 4, 8, 0.0f32, mut rng)?
+    // <<<
+}
+
+priv fn lstm(mut params: torch.Params, mut rng: std.rand.Rng, ids: [u64], next: [u64], mut out: Vec<u64>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> site:index.html#3
+    let body = torch.nn.LSTM.new(mut params, "body", 16, 16, 1, mut rng)
+    let model = torch.models.LanguageModel.new<torch.nn.LSTM>(mut params, 5, 16, move body, mut rng)
+    let opt = torch.optim.Adam.new(params, torch.optim.AdamOptions { lr: 0.02f32 })
+    for _step in 0..80 {
+        model.train_step(mut params, mut opt, ids, next, 1, .Some(1.0f32))?
+    }
+    model.generate(params, mut out, 4, 8, 0.0f32, mut rng)?
+    // <<<
+}
+
+priv fn rnn(mut params: torch.Params, mut rng: std.rand.Rng, ids: [u64], next: [u64], mut out: Vec<u64>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> site:index.html#4
+    let body = torch.nn.RNN.new(mut params, "body", 16, 16, 1, mut rng)
+    let model = torch.models.LanguageModel.new<torch.nn.RNN>(mut params, 5, 16, move body, mut rng)
+    let opt = torch.optim.Adam.new(params, torch.optim.AdamOptions { lr: 0.02f32 })
+    for _step in 0..80 {
+        model.train_step(mut params, mut opt, ids, next, 1, .Some(1.0f32))?
+    }
+    model.generate(params, mut out, 4, 8, 0.0f32, mut rng)?
+    // <<<
+}
+
+priv fn relu(mut t: torch.Tape, x: torch.Var) -> torch.Var needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> site:index.html#5
+    let y = t.relu(x)
+    // <<<
+    y
+}
+
+priv fn softmax(mut t: torch.Tape, x: torch.Var) -> torch.Var needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> site:index.html#6 site:index.html#7
+    let y = t.softmax(x)?
+    // <<<
+    y
+}
+
+priv fn train(mut params: torch.Params, seed: u64, layer: torch.nn.Linear, x: torch.Var, targets: [u64], mut opt: torch.optim.Adam) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> site:index.html#8
+    let t = params.training_tape(seed)
+    let logits = layer.forward(mut t, x)?
+    let loss = t.cross_entropy(logits, targets)?
+    t.backward(loss)?
+    let grads = torch.Tape.into_param_grads(move t)
+    torch.optim.clip_grad_norm_(mut grads, 1.0f32, torch.optim.ClipOptions {})?
+    opt.step(mut params, grads)
+    // <<<
+}
+
+priv fn modes(params: torch.Params, seed: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> site:index.html#9
+    let training = params.training_tape(seed)
+    let predicting = params.tape()
+    // <<<
+}
+
+priv fn save(mut params: torch.Params) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> site:index.html#10
+    torch.io.save(params, "model.safetensors")?
+    torch.io.load(mut params, "model.safetensors")?
+    // <<<
+}
+
+priv fn pretrained() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> site:index.html#11
+    let m = torch.hub.Pretrained.load("gpt2")?
+    // <<<
+}
+
+priv fn bf16() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> site:index.html#12
+    let m = torch.hub.Pretrained.load_as("gpt2", .BF16)?
+    // <<<
+}
+
+priv fn q8() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> site:index.html#13
+    let m = torch.hub.Pretrained.load_as("gpt2", .Q8_0)?
+    // <<<
+}
+
+priv fn q4() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> site:index.html#14
+    let m = torch.hub.Pretrained.load_as("gpt2", .Q4_0)?
+    // <<<
+}
+
+priv fn generate() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> site:index.html#15
+    let m = torch.hub.Pretrained.load("gpt2")?
+    let rng = std.rand.seeded(0)
+    let ids: Vec<u64> = [464, 3290]
+    m.model.generate(m.params, mut ids, 40, m.config.context, 0.0f32, mut rng)?
+    // <<<
+}
+
+priv fn gguf() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> site:index.html#16
+    let file = "SmolLM2-360M-Instruct-Q4_K_M.gguf"
+    let m = torch.hub.Pretrained.load_gguf(file)?
+    let vocab = torch.hub.GgufVocab.load(file)?
+    // <<<
+}
+
+priv fn tokenizer() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.io.CheckpointError, torch.text.TokenizerError, torch.optim.NonFiniteNorm } {
+    // >>> site:index.html#17
+    let tokenizer = torch.text.Tokenizer.load("gpt2/tokenizer.json")?
+    let ids = tokenizer.encode("Hello world")
+    let text = tokenizer.decode(ids)
+    // <<<
+}

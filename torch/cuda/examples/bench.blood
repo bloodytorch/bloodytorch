@@ -1,0 +1,64 @@
+/// Times training steps of a small GPT-style model on the CPU and the GPU.
+///
+///     blood run --release torch.cuda.examples.bench.main
+namespace torch.cuda.examples.bench
+
+priv const VOCAB: u64 = 1000
+priv const BATCH: u64 = 8
+priv const CONTEXT: u64 = 64
+priv const CPU_STEPS: u64 = 3
+priv const GPU_STEPS: u64 = 60
+
+/// A model of `width`, trained on the same made-up tokens by both.
+priv fn compare(width: u64, layers: u64) needs { torch.cuda.Cu, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, torch.cuda.CudaError } {
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let config = torch.models.TransformerConfig { width, heads: width / 32, layers, context: CONTEXT, dropout: 0.1f32 }
+    let body = torch.models.Decoder.new(mut p, "decoder", config, mut rng)
+    let m = torch.models.LanguageModel.new<torch.models.Decoder>(mut p, VOCAB, width, move body, mut rng)
+    let ids = [i * i * 31 % VOCAB for i in 0..BATCH * CONTEXT]
+    let targets = [(i + 1) * (i + 1) * 31 % VOCAB for i in 0..BATCH * CONTEXT]
+    let gpu = torch.cuda.Gpu.open(p)?
+    let shapes = p.clone()
+
+    let opt = torch.optim.Adam.new(p, torch.optim.AdamOptions { lr: 0.001f32 })
+    let started = std.perf.now_ns()
+    let cpu_loss = 0.0f32
+    for _i in 0..CPU_STEPS { cpu_loss = m.train_step(mut p, mut opt, ids, targets, BATCH, .Some(1.0f32))? }
+    let cpu = (std.perf.now_ns() - started) / CPU_STEPS
+
+    let gpu_loss = 0.0f32
+    let begun = std.perf.now_ns()
+    for i in 0..CPU_STEPS + GPU_STEPS {
+        // The first steps, which also warm up, are the ones to compare with the CPU's.
+        if i == CPU_STEPS { begun = std.perf.now_ns() }
+        let t = shapes.graph(.Some(i))
+        let loss = m.loss(mut t, ids, targets, BATCH)?
+        let value = gpu.train_step(t, loss, torch.optim.AdamOptions { lr: 0.001f32 }, .Some(1.0f32))?
+        if i < CPU_STEPS { gpu_loss = value }
+    }
+    let took = (std.perf.now_ns() - begun) / GPU_STEPS
+    gpu.close()
+    std.sys.Stdio.write_out("${p.count()} parameters: cpu ${cpu / 1000} us per step, gpu ${took / 1000} us; loss at step $CPU_STEPS $cpu_loss and $gpu_loss\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError } {
+    provide { torch.cuda.Cu } {
+        try {
+            compare(64, 2)?
+            compare(256, 4)?
+            compare(512, 6)?
+        } catch {
+            torch.cuda.CudaError.Failed { call, code } => {
+                std.sys.Stdio.eprintln("$call failed: $code")
+                return 1
+            }
+            torch.cuda.CudaError.BadProgram { log } => {
+                std.sys.Stdio.eprintln(log)
+                return 1
+            }
+            _ => ?
+        }
+    }
+    0
+}

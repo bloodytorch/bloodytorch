@@ -1,0 +1,15 @@
+/// `torch.nn`: PyTorch's layers, recurrent networks, attention and Transformer.
+Package {
+    name: "torch.nn"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "torch", caps: [] }
+        Dep { name: "torch.optim", caps: [] }
+    ]
+    test_caps: [.Fs, .Scheduler]
+    test_deps: [
+        Dep { name: "torch.data", caps: [.Scheduler] }
+        Dep { name: "torch.io", caps: [.Fs] }
+    ]
+}

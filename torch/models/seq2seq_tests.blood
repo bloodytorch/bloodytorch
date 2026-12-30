@@ -1,0 +1,118 @@
+namespace torch.models
+
+priv fn small(norm: NormOrder) -> TransformerConfig { TransformerConfig { width: 8, heads: 2, layers: 2, context: 6, inner: .Some(12), norm } }
+
+priv fn encode_once(p: torch.Params, e: Encoder, x: torch.Tensor, keep: [bool]) -> Vec<f32> fails { torch.ShapeError } {
+    let t = p.tape()
+    let v = t.leaf(x.clone())
+    let y = e.forward(mut t, v, keep)?
+    t.value(y).data.clone()
+}
+
+test "an encoder reads both ways but never reads padding" {
+    for order in [NormOrder.Before, NormOrder.After] {
+        let rng = std.rand.seeded(3)
+        let p = torch.Params.new()
+        let e = Encoder.new(mut p, "encoder", small(order), mut rng)
+        let x = torch.Tensor.randn([1, 5, 8], 1.0f32, mut rng)
+        let moved = x.clone()
+        for i in 3 * 8..5 * 8 { moved.data[i] += 1.0f32 }
+        // Positions 3 and 4 hold padding.
+        let keep: Vec<bool> = [true, true, true, false, false]
+        let a = encode_once(p, e, x, keep)?
+        let b = encode_once(p, e, moved, keep)?
+        assert a[0..24].to_vec() == b[0..24].to_vec()
+        let c = encode_once(p, e, x, [])?
+        let d = encode_once(p, e, moved, [])?
+        assert c[0..8].to_vec() != d[0..8].to_vec()
+    }
+}
+
+/// The batch loss with parameters `p`.
+priv fn pair_loss(m: Seq2Seq, p: torch.Params, b: torch.PairBatch) -> f32 fails { torch.ShapeError } {
+    let t = p.tape()
+    let loss = m.loss(mut t, b)?
+    t.value(loss).data[0]
+}
+
+/// Whether one element from the middle of every parameter has the gradient that central
+/// differences give.
+priv fn pair_grads_ok(order: NormOrder) -> bool fails { torch.ShapeError } {
+    let rng = std.rand.seeded(8)
+    let p = torch.Params.new()
+    let m = Seq2Seq.new(mut p, "t", 6, 6, 0, small(order), mut rng)
+    let b = torch.PairBatch { source: [3, 4, 5, 4, 0, 0], target_in: [1, 5, 4, 1, 3, 0], target_out: [5, 4, 2, 3, 2, 0], batch: 2 }
+    let t = p.tape()
+    let loss = m.loss(mut t, b)?
+    t.backward(loss)?
+    let grads = torch.Tape.into_param_grads(move t)
+    let h = 0.01f32
+    for k in 0..p.len() {
+        let i = p.value(k).data.len() / 2
+        let at = p.value(k).data[i]
+        poke(mut p, k, i, at + h)
+        let hi = pair_loss(m, p, b)?
+        poke(mut p, k, i, at - h)
+        let lo = pair_loss(m, p, b)?
+        poke(mut p, k, i, at)
+        let want = (hi - lo) / (2.0f32 * h)
+        if !((grads[k][i] - want).abs() <= 0.005f32) { return false }
+    }
+    true
+}
+
+test "encoder-decoder gradients match central differences, normalizing before" { assert pair_grads_ok(.Before)? }
+
+test "encoder-decoder gradients match central differences, normalizing after" { assert pair_grads_ok(.After)? }
+
+test "padding a batch gives each pair the logits it has alone" {
+    let rng = std.rand.seeded(4)
+    let p = torch.Params.new()
+    let m = Seq2Seq.new(mut p, "t", 6, 6, 0, small(.Before), mut rng)
+    let t = p.tape()
+    let both = m.logits(mut t, [3, 4, 5, 4, 0, 0], [1, 5, 4, 1, 3, 0], 2)?
+    let alone = m.logits(mut t, [4], [1, 3], 1)?
+    assert all_close(t.value(both).data[18..30], t.value(alone).data, 0.00001f32)
+}
+
+test "decoders with and without memory can't be mixed up" {
+    let rng = std.rand.seeded(4)
+    let p = torch.Params.new()
+    let plain = Decoder.new(mut p, "plain", small(.Before), mut rng)
+    let paired = Decoder.with_memory(mut p, "paired", small(.Before), mut rng)
+    let t = p.tape()
+    let x = t.leaf(torch.Tensor.zeros([1, 2, 8]))
+    let memory = Memory { values: x }
+    assert (try plain.decode(mut t, x, memory)).is_err()
+    assert (try torch.nn.SequenceModel.forward(paired, mut t, x)).is_err()
+    assert (try paired.decode(mut t, x, memory)).is_ok()
+}
+
+test "config validity" {
+    assert small(.Before).is_valid()
+    assert !TransformerConfig { heads: 3, ..small(.Before) }.is_valid()
+    assert !TransformerConfig { inner: .Some(0), ..small(.Before) }.is_valid()
+}
+
+test "an encoder-decoder learns to reverse and survives a checkpoint" {
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let c = TransformerConfig { width: 16, heads: 2, layers: 1, context: 5, inner: .Some(16) }
+    let m = Seq2Seq.new(mut p, "t", 6, 6, 0, c, mut rng)
+    let sources: Vec<Vec<u64>> = [[3, 4, 5], [5, 3], [4]]
+    let pairs: Vec<torch.data.Pair> = []
+    for s in sources {
+        let n = s.len()
+        pairs.push(torch.data.Pair { source: s.clone(), target: [s[n - 1 - i] for i in 0..n] })
+    }
+    let l = torch.data.PairLoader.new(pairs.clone(), torch.data.SpecialTokens { pad: 0, start: 1, stop: 2 }, torch.data.LoaderOptions { batch_size: 3, shuffle: true, seed: 1 })
+    let opt = torch.optim.Adam.new(p, torch.optim.AdamOptions { lr: 0.02f32 })
+    for _epoch in 0..30 {
+        while l.next() is .Some(b) { m.train_step(mut p, mut opt, b, .Some(1.0f32))? }
+    }
+    let rng2 = std.rand.seeded(2)
+    let q = torch.Params.new()
+    let n = Seq2Seq.new(mut q, "t", 6, 6, 0, c, mut rng2)
+    torch.io.load_bytes(mut q, torch.io.to_bytes(p))?
+    for pair in pairs { assert n.generate(q, pair.source, 1, 2, 4)? == pair.target }
+}

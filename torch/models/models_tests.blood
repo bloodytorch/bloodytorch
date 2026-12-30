@@ -1,0 +1,202 @@
+namespace torch.models
+
+/// Whether no two elements differ by more than `tol`.
+priv fn all_close(got: [f32], want: [f32], tol: f32) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        // Written so that NaN counts as a difference.
+        if !((got[i] - want[i]).abs() <= tol) { return false }
+    }
+    true
+}
+
+/// Trains on one repeating sequence, then checks the loss and greedy generation.
+priv fn overfits<M: torch.nn.SequenceModel>(move p: torch.Params, move body: M, mut rng: std.rand.Rng) -> bool fails { torch.ShapeError } {
+    // After a 1 comes either 2 or 3, so a model must remember what came before it.
+    let ids: Vec<u64> = [0, 1, 2, 4, 1, 3, 0, 1]
+    let targets: Vec<u64> = [1, 2, 4, 1, 3, 0, 1, 2]
+    let model = LanguageModel.new<M>(mut p, 5, 16, move body, mut rng)
+    let opt = torch.optim.Adam.new(p, torch.optim.AdamOptions { lr: 0.02f32 })
+    let first = model.train_step(mut p, mut opt, ids, targets, 1, .Some(1.0f32))?
+    let last = first
+    for _i in 0..80 { last = model.train_step(mut p, mut opt, ids, targets, 1, .Some(1.0f32))? }
+    let out: Vec<u64> = [0]
+    model.generate(p, mut out, 7, 8, 0.0f32, mut rng)?
+    first > 0.7f32 && last < 0.1f32 && out == ids
+}
+
+/// Whether changing the last two inputs leaves every earlier output exactly the same, while
+/// changing the first input reaches the last output.
+priv fn is_causal<M: torch.nn.SequenceModel>(p: torch.Params, body: M, mut rng: std.rand.Rng) -> bool fails { torch.ShapeError } {
+    let x = torch.Tensor.randn([1, 6, 16], 1.0f32, mut rng)
+    let late = x.clone()
+    for i in 4 * 16..6 * 16 { late.data[i] += 1.0f32 }
+    let early = x.clone()
+    for i in 0..16 { early.data[i] += 1.0f32 }
+    let base_out = run_body(p, body, move x)?
+    let late_out = run_body(p, body, move late)?
+    let early_out = run_body(p, body, move early)?
+    let split: u64 = 4 * 16
+    base_out[0..split].to_vec() == late_out[0..split].to_vec()
+        && base_out[split..96].to_vec() != late_out[split..96].to_vec()
+        && base_out[80..96].to_vec() != early_out[80..96].to_vec()
+}
+
+priv fn run_body<M: torch.nn.SequenceModel>(p: torch.Params, body: M, move x: torch.Tensor) -> Vec<f32> fails { torch.ShapeError } {
+    let t = p.tape()
+    let v = t.leaf(move x)
+    let y = torch.nn.SequenceModel.forward(body, mut t, v)?
+    t.value(y).data.clone()
+}
+
+/// Sets element `i` of parameter `k`.
+priv fn poke(mut p: torch.Params, k: u64, i: u64, x: f32) {
+    let w = p.data_mut(k)
+    w[i] = x
+}
+
+/// Whether the gradient of every parameter agrees with central differences.
+priv fn model_grads_ok<M: torch.nn.SequenceModel>(p: torch.Params, body: M, mut rng: std.rand.Rng) -> bool fails { torch.ShapeError } {
+    let x = torch.Tensor.randn([2, 3, 4], 1.0f32, mut rng)
+    let w = torch.Tensor.randn([2, 3, 4], 1.0f32, mut rng)
+    let t = p.tape()
+    let loss = probe(mut t, body, x, w)?
+    t.backward(loss)?
+    let h = 0.01f32
+    let moved = p.clone()
+    for k in 0..p.len() {
+        // A spread of up to four elements from each parameter.
+        let n = p.value(k).data.len()
+        for j in 0..std.num.min(n, 4) {
+            let i = j * n / std.num.min(n, 4)
+            let at = p.value(k).data[i]
+            poke(mut moved, k, i, at + h)
+            let hi = probe_value(moved, body, x, w)?
+            poke(mut moved, k, i, at - h)
+            let lo = probe_value(moved, body, x, w)?
+            poke(mut moved, k, i, at)
+            let want = (hi - lo) / (2.0f32 * h)
+            let got = t.grad(torch.Var { id: k })[i]
+            if !((got - want).abs() <= 0.02f32 * (1.0f32 + want.abs())) { return false }
+        }
+    }
+    true
+}
+
+priv fn probe_value<M: torch.nn.SequenceModel>(p: torch.Params, body: M, x: torch.Tensor, w: torch.Tensor) -> f32 fails { torch.ShapeError } {
+    let t = p.tape()
+    let v = probe(mut t, body, x, w)?
+    t.value(v).data[0]
+}
+
+priv fn probe<M: torch.nn.SequenceModel>(mut t: torch.Tape, body: M, x: torch.Tensor, w: torch.Tensor) -> torch.Var fails { torch.ShapeError } {
+    let vx = t.leaf(x.clone())
+    let y = torch.nn.SequenceModel.forward(body, mut t, vx)?
+    let vw = t.leaf(w.clone())
+    let scaled = t.mul(y, vw)?
+    t.sum(scaled)
+}
+
+test "rnn overfits a sequence" {
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let body = torch.nn.RNN.new(mut p, "rnn", 16, 16, 1, mut rng)
+    assert overfits(move p, move body, mut rng)?
+}
+
+test "lstm overfits a sequence" {
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let body = torch.nn.LSTM.new(mut p, "lstm", 16, 16, 1, mut rng)
+    assert overfits(move p, move body, mut rng)?
+}
+
+test "decoder overfits a sequence" {
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let body = Decoder.new(mut p, "decoder", TransformerConfig { width: 16, heads: 2, layers: 1, context: 8 }, mut rng)
+    assert overfits(move p, move body, mut rng)?
+}
+
+test "later inputs never change earlier outputs" {
+    let rng = std.rand.seeded(5)
+    let p = torch.Params.new()
+    let rnn = torch.nn.RNN.new(mut p, "rnn", 16, 16, 2, mut rng)
+    let lstm = torch.nn.LSTM.new(mut p, "lstm", 16, 16, 2, mut rng)
+    let decoder = Decoder.new(mut p, "decoder", TransformerConfig { width: 16, heads: 4, layers: 2, context: 6 }, mut rng)
+    assert is_causal(p, rnn, mut rng)?
+    assert is_causal(p, lstm, mut rng)?
+    assert is_causal(p, decoder, mut rng)?
+}
+
+test "whole-model gradients match central differences" {
+    let rng = std.rand.seeded(6)
+    let p = torch.Params.new()
+    let rnn = torch.nn.RNN.new(mut p, "rnn", 4, 4, 2, mut rng)
+    assert model_grads_ok(p, rnn, mut rng)?
+    let q = torch.Params.new()
+    let lstm = torch.nn.LSTM.new(mut q, "lstm", 4, 4, 2, mut rng)
+    assert model_grads_ok(q, lstm, mut rng)?
+    let r = torch.Params.new()
+    let decoder = Decoder.new(mut r, "decoder", TransformerConfig { width: 4, heads: 2, layers: 1, context: 3 }, mut rng)
+    assert model_grads_ok(r, decoder, mut rng)?
+}
+
+test "an LSTM step has the textbook value" {
+    // One unit with every weight 0 and biases that add up to 1: h = sigmoid(1) * tanh(sigmoid(1) * tanh(1)).
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let lstm = torch.nn.LSTM.new(mut p, "lstm", 1, 1, 1, mut rng)
+    p.set(0, torch.Tensor.zeros([4, 1]))?
+    p.set(1, torch.Tensor.zeros([4, 1]))?
+    p.set(2, torch.Tensor.full([4], 0.25f32))?
+    p.set(3, torch.Tensor.full([4], 0.75f32))?
+    let out = run_body(p, lstm, torch.Tensor.zeros([1, 1, 1]))?
+    assert (out[0] - 0.36960f32).abs() < 0.0001f32
+}
+
+test "a decoder refuses sequences longer than its context" {
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let body = Decoder.new(mut p, "decoder", TransformerConfig { width: 4, heads: 2, layers: 1, context: 3 }, mut rng)
+    assert (try run_body(p, body, torch.Tensor.zeros([1, 4, 4]))).is_err()
+}
+
+test "train_step clips only when asked" {
+    let (ids, targets): (Vec<u64>, Vec<u64>) = ([0, 1, 2, 4], [1, 2, 4, 1])
+    let results: Vec<torch.Params> = []
+    for limit in [Option<f32>.None, .Some(1000.0f32), .Some(0.0f32)] {
+        let rng = std.rand.seeded(1)
+        let p = torch.Params.new()
+        let body = torch.nn.RNN.new(mut p, "rnn", 4, 4, 1, mut rng)
+        let m = LanguageModel.new<torch.nn.RNN>(mut p, 5, 4, move body, mut rng)
+        let before = p.clone()
+        let opt = torch.optim.Adam.new(p, torch.optim.AdamOptions { lr: 0.02f32 })
+        m.train_step(mut p, mut opt, ids, targets, 1, limit)?
+        // A limit of 0 leaves nothing to learn from.
+        if limit == .Some(0.0f32) { for i in 0..p.len() { assert p.value(i) == before.value(i) } } else { results.push(move p) }
+    }
+    // A limit far above the norm changes nothing.
+    for i in 0..results[0].len() { assert results[0].value(i) == results[1].value(i) }
+}
+
+test "a language model takes a recurrent network whatever its batch_first, but not one that reads ahead" {
+    let ids: Vec<u64> = [0, 1, 2, 3, 2, 1]
+    let results: Vec<Vec<f32>> = []
+    for batch_first in [false, true] {
+        let rng = std.rand.seeded(1)
+        let p = torch.Params.new()
+        let body = torch.nn.RNN.new(mut p, "r", 4, 4, 1, mut rng, torch.nn.RNNOptions { batch_first })
+        let m = LanguageModel.new<torch.nn.RNN>(mut p, 5, 4, move body, mut rng)
+        let t = p.tape()
+        let y = m.logits(mut t, ids, 2)?
+        results.push(t.value(y).data.clone())
+    }
+    assert results[0] == results[1]
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let body = torch.nn.LSTM.new(mut p, "l", 4, 4, 1, mut rng, torch.nn.LSTMOptions { bidirectional: true })
+    let m = LanguageModel.new<torch.nn.LSTM>(mut p, 5, 4, move body, mut rng)
+    let t = p.tape()
+    assert (try m.logits(mut t, ids, 2)).is_err()
+}

@@ -1,0 +1,133 @@
+namespace torch.nn
+
+/// The network of a fixture.
+priv enum Built { Rnn { m: RNN }, LSTM { m: LSTM } }
+
+/// Adds the fixture's network to `p`, with random starting values.
+priv fn build_case(c: RecurrentCase, mut p: torch.Params) -> Built {
+    let rng = std.rand.seeded(1)
+    if c.kind == "LSTM" { return .LSTM(LSTM.new(mut p, "net", 2, 3, c.layers, mut rng, LSTMOptions { bias: c.bias, batch_first: c.batch_first, dropout: c.dropout, bidirectional: c.bidirectional })) }
+    let nonlinearity: Nonlinearity = if c.kind == "RNN relu" { .Relu } else { .Tanh }
+    .Rnn(RNN.new(mut p, "net", 2, 3, c.layers, mut rng, RNNOptions { nonlinearity, bias: c.bias, batch_first: c.batch_first, dropout: c.dropout, bidirectional: c.bidirectional }))
+}
+
+/// Whether two lists differ by at most `1e-5`, relative to values above 1.
+priv fn near(got: [f32], want: [f32]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() { if !((got[i] - want[i]).abs() <= 0.00001f32 * (1.0f32 + want[i].abs())) { return false } }
+    true
+}
+
+/// What is wrong with the first result that differs from PyTorch's, or `None`.
+priv fn first_wrong_part(c: RecurrentCase) -> Option<str> fails { torch.ShapeError } {
+    let p = torch.Params.new()
+    let net = build_case(c, mut p)
+    if p.len() != c.params.len() { return .Some("${c.name}: ${p.len()} parameters") }
+    for i in 0..p.len() {
+        if p.name(i) != "net.${c.names[i]}" || p.value(i).shape != c.params[i].shape { return .Some("${c.name}: ${p.name(i)} of ${p.value(i).shape}") }
+        p.set(i, torch.Tensor.from_vec(c.params[i].shape, c.params[i].data.clone())?)?
+    }
+    let t = p.training_tape(1)
+    let x = t.leaf(torch.Tensor.from_vec(c.x.shape, c.x.data.clone())?)
+    let starts: Vec<torch.Var> = []
+    for s in c.states { starts.push(t.leaf(torch.Tensor.from_vec(s.shape, s.data.clone())?)) }
+    let results: Vec<torch.Var> = match net {
+        .Rnn(m) => {
+            let h0: Option<torch.Var> = if starts.is_empty() { .None } else { .Some(starts[0]) }
+            let (out, h) = m.forward(mut t, x, h0)?
+            [out, h]
+        }
+        .LSTM(m) => {
+            let start: Option<(torch.Var, torch.Var)> = if starts.is_empty() { .None } else { .Some((starts[0], starts[1])) }
+            let (out, last) = m.forward(mut t, x, start)?
+            [out, last.0, last.1]
+        }
+    }
+    let loss = t.leaf(torch.Tensor.zeros([]))
+    for i in 0..results.len() {
+        let got = t.value(results[i])
+        if got.shape != c.results[i].shape || !near(got.data, c.results[i].data) { return .Some("${c.name}: result $i is ${got.shape} ${got.data}, want ${c.results[i].shape} ${c.results[i].data}") }
+        let w = t.leaf(torch.Tensor.from_vec(c.upstream[i].shape, c.upstream[i].data.clone())?)
+        let part = t.mul(results[i], w)?
+        let total = t.sum(part)
+        loss = t.add(loss, total)?
+    }
+    t.backward(loss)?
+    let vars: Vec<torch.Var> = [torch.Var { id: i } for i in 0..p.len()]
+    vars.push(x)
+    vars.append_copy(starts)
+    for i in 0..vars.len() { if !near(t.grad(vars[i]), c.grads[i]) { return .Some("${c.name}: gradient $i is ${t.grad(vars[i]).to_vec()}, want ${c.grads[i]}") } }
+    .None
+}
+
+test "RNN and LSTM give PyTorch's outputs, final states and gradients, whatever their options" {
+    let cases = recurrent_cases()
+    assert cases.len() == 42
+    for c in cases { assert first_wrong_part(c)? == .None }
+}
+
+test "recurrent networks start uniform within 1 / sqrt(hidden), as in PyTorch" {
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let _ = LSTM.new(mut p, "l", 50, 16, 1, mut rng)
+    let _ = RNN.new(mut p, "r", 300, 16, 1, mut rng)
+    for i in 0..p.len() {
+        let largest = 0.0f32
+        for v in p.value(i).data { largest = std.f32.max(largest, v.abs()) }
+        assert largest <= 0.25f32 && largest > 0.15f32
+    }
+}
+
+test "dropout between layers is only for training, and leaves the last output alone" {
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let plain = LSTM.new(mut p, "l", 2, 8, 2, mut rng)
+    let again = std.rand.seeded(1)
+    let q = torch.Params.new()
+    let dropping = LSTM.new(mut q, "l", 2, 8, 2, mut again, LSTMOptions { dropout: 0.5f32 })
+    let x = torch.Tensor.randn([5, 2, 2], 1.0f32, mut rng)
+    let outputs: Vec<Vec<f32>> = []
+    for training in [false, true] {
+        let a = if training { p.training_tape(3) } else { p.tape() }
+        let b = if training { q.training_tape(3) } else { q.tape() }
+        let va = a.leaf(x.clone())
+        let vb = b.leaf(x.clone())
+        let (y, _s) = plain.forward(mut a, va)?
+        let (z, _r) = dropping.forward(mut b, vb)?
+        assert (a.value(y).data == b.value(z).data) == !training
+        for v in b.value(z).data { assert v != 0.0f32 }
+        outputs.push(b.value(z).data.clone())
+    }
+    assert outputs[0] != outputs[1]
+}
+
+/// Whether an LSTM of 2 layers takes an input and states of these shapes.
+priv fn takes(x: [u64], h: Option<Vec<u64>>, c: [u64], batch_first: bool) -> bool {
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let m = LSTM.new(mut p, "l", 3, 4, 2, mut rng, LSTMOptions { batch_first })
+    let t = p.tape()
+    let vx = t.leaf(torch.Tensor.zeros(x))
+    let start: Option<(torch.Var, torch.Var)> = match h {
+        .Some(s) => .Some((t.leaf(torch.Tensor.zeros(s)), t.leaf(torch.Tensor.zeros(c))))
+        .None => .None
+    }
+    (try m.forward(mut t, vx, start)).is_ok()
+}
+
+test "a recurrent network refuses the shapes that PyTorch refuses" {
+    // No sequences at all are fine.
+    assert takes([5, 2, 3], .None, [], false) && takes([5, 3], .None, [], true) && takes([5, 0, 3], .None, [], false)
+    // No time steps, another width, and too few or many dimensions.
+    let wrong: Vec<Vec<u64>> = [[0, 2, 3], [5, 2, 2], [3], [1, 5, 2, 3]]
+    for x in wrong { assert !takes(x, .None, [], false) }
+    assert takes([5, 2, 3], .Some([2, 2, 4]), [2, 2, 4], false)
+    // The states have the layers first even when the input has the batch first.
+    assert takes([3, 5, 3], .Some([2, 3, 4]), [2, 3, 4], true)
+    assert !takes([3, 5, 3], .Some([3, 2, 4]), [3, 2, 4], true)
+    assert !takes([5, 2, 3], .Some([2, 1, 4]), [2, 1, 4], false)
+    assert !takes([5, 2, 3], .Some([2, 2, 4]), [2, 1, 4], false)
+    // One sequence has states without a batch, and only it.
+    assert takes([5, 3], .Some([2, 4]), [2, 4], false)
+    assert !takes([5, 3], .Some([2, 1, 4]), [2, 1, 4], false) && !takes([5, 2, 3], .Some([2, 4]), [2, 4], false)
+}

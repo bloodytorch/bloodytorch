@@ -1,0 +1,7 @@
+/// `torch.text`: the byte-level BPE tokenizer of GPT-2 and many later models. It needs no other
+/// `torch` package.
+Package {
+    name: "torch.text"
+    version: "0.1.0"
+    caps: [.Fs]
+}

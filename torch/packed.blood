@@ -1,0 +1,97 @@
+// Kernel: matrix products whose right side is stored in another type than `f32`. Rows are decoded
+// one at a time; `Q8_0` and `Q4_0` weights instead use 8-bit dot products with the left side
+// quantized to `Q8_0` blocks, as llama.cpp does on the CPU.
+// Reference: torch/dtype.blood#Tensor.to_f32, then torch/kernels.blood#matmul_add
+// Test: torch/storage_tests.blood#stored matrix products match the decoded weights
+namespace torch
+
+/// `c += a * b` where `a` is `m x k` and `b` is stored as `n` rows of `k`, so that
+/// `c[i, j] += dot(row i of a, stored row j of b)`.
+priv fn stored_dot_add(m: u64, k: u64, n: u64, a: [f32], b: Tensor, mut c: [f32]) {
+    if (b.dtype == .Q8_0 || b.dtype == .Q4_0) && k % 32 == 0 {
+        quantized_dot_add(m, k, n, a, b, mut c)
+        return
+    }
+    let row = Vec.filled<f32>(k, 0.0f32)
+    for j in 0..n {
+        b.decode_row(j, mut row)
+        for i in 0..m { c[i * n + j] += dot(a[i * k..(i + 1) * k], row) }
+    }
+}
+
+/// `c += a * b` where `a` is `m x k` and `b` is stored as `k` rows of `n`.
+priv fn stored_axpy_add(m: u64, k: u64, n: u64, a: [f32], b: Tensor, mut c: [f32]) {
+    let row = Vec.filled<f32>(n, 0.0f32)
+    for p in 0..k {
+        b.decode_row(p, mut row)
+        for i in 0..m { axpy(a[i * k + p], row, mut c[i * n..(i + 1) * n]) }
+    }
+}
+
+/// The rows of `a` as `Q8_0` blocks: signed bytes, with 16 bytes to spare at the end so a
+/// 32-byte load at the second half of the last block stays inside; a scale per block; and
+/// the sum of each block's bytes.
+priv struct QuantizedRows { q: Vec<u8>, scales: Vec<f32>, sums: Vec<i32> }
+
+priv fn quantize_rows(a: [f32]) -> QuantizedRows requires a.len() % 32 == 0 {
+    let blocks = a.len() / 32
+    let out = QuantizedRows { q: Vec.filled<u8>(a.len() + 16, 0), scales: Vec.filled<f32>(blocks, 0.0f32), sums: Vec.filled<i32>(blocks, 0i32) }
+    for b in 0..blocks {
+        let top = 0.0f32
+        for j in 0..32 { top = std.f32.max(top, std.f32.abs(a[32 * b + j])) }
+        let d = top / 127.0f32
+        let inverse = if d != 0.0f32 { 1.0f32 / d } else { 0.0f32 }
+        let sum: i32 = 0
+        for j in 0..32 {
+            let q = std.f32.round(a[32 * b + j] * inverse).to_i32()
+            out.q[32 * b + j] = (q & 255).to_u8()
+            sum += q
+        }
+        out.scales[b] = d
+        out.sums[b] = sum
+    }
+    out
+}
+
+/// The low four bits of the first 16 bytes; the other lanes are zero.
+priv fn low_nibbles() -> simd<u8, 32> {
+    let lanes: [u8; 32] = [15u8, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    std.simd.u8x32.from_array(lanes)
+}
+
+/// `stored_dot_add` for `Q8_0` and `Q4_0` weights, with `k` a multiple of 32.
+priv fn quantized_dot_add(m: u64, k: u64, n: u64, a: [f32], b: Tensor, mut c: [f32]) {
+    let blocks = k / 32
+    let x = quantize_rows(a)
+    let w = b.packed.view_of()
+    let size = b.dtype.block_bytes()
+    let q4 = b.dtype == .Q4_0
+    let mask = low_nibbles()
+    let four = std.simd.u8x32.splat(4u8)
+    let zero = std.simd.i32x8.splat(0i32)
+    for j in 0..n {
+        let row_at = j * blocks * size
+        for i in 0..m {
+            let total = 0.0f32
+            for blk in 0..blocks {
+                let at = row_at + blk * size
+                let scale = f16_at(w, at) * x.scales[i * blocks + blk]
+                let from = i * k + 32 * blk
+                let sum: i32 = 0
+                if q4 {
+                    // Bytes past the block belong to the next one; the mask drops them.
+                    let v = if at + 34 <= w.len() { std.simd.u8x32.load(w, at + 2) } else { std.simd.u8x32.load_tail(w, at + 2, 0u8) }
+                    let low = v & mask
+                    let high = (v >> four) & mask
+                    let acc = std.simd.u8x32.usdot(zero, low, std.simd.i8x32.load(x.q, from))
+                    acc = std.simd.u8x32.usdot(acc, high, std.simd.i8x32.load(x.q, from + 16))
+                    sum = std.simd.i32x8.reduce_add(acc) - 8i32 * x.sums[i * blocks + blk]
+                } else {
+                    sum = std.simd.i32x8.reduce_add(std.simd.i8x32.sdot(zero, std.simd.i8x32.load(w, at + 2), std.simd.i8x32.load(x.q, from)))
+                }
+                total = std.f32.fma(scale, sum.to_f32(), total)
+            }
+            c[i * n + j] += total
+        }
+    }
+}

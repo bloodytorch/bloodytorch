@@ -1,0 +1,8 @@
+/// `torch`: tensors, automatic differentiation and parameters, in pure Blood. The other `torch.*`
+/// packages build on this one.
+Package {
+    name: "torch"
+    version: "0.1.0"
+    caps: []
+    test_deps: [Dep { name: "blas", source: .Blood }]
+}

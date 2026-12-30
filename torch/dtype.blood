@@ -1,0 +1,372 @@
+/// How a tensor stores its numbers, and conversions between the ways.
+///
+/// An `F32` tensor keeps its values in `Tensor.data`. Every other type keeps them encoded in
+/// `Tensor.packed`, row after row, with each row a whole number of blocks. The block formats are
+/// the ones GGUF files use, byte for byte, so a GGUF tensor can be used without converting it.
+namespace torch
+
+@derive(Copy, Eq, Show)
+pub enum Dtype {
+    F32
+    /// IEEE half precision: 5 exponent bits, 10 fraction bits.
+    F16
+    /// Brain float: the top 16 bits of an `f32`, so the same range with 7 fraction bits.
+    BF16
+    /// Blocks of 32: an `f16` scale `d`, then 32 signed bytes `q`. The value is `d * q`.
+    Q8_0
+    /// Blocks of 32: an `f16` scale `d`, then 16 bytes of 4-bit `q` (the low halves are values
+    /// 0..16, the high halves 16..32). The value is `d * (q - 8)`.
+    Q4_0
+    /// Blocks of 32: scale `d` and minimum `m` as `f16`, then 16 bytes of 4-bit `q`: `d * q + m`.
+    Q4_1
+    /// Blocks of 32: an `f16` scale, 4 bytes holding each value's fifth bit, then 16 bytes of the
+    /// low 4 bits. The value is `d * (q - 16)`.
+    Q5_0
+    /// Blocks of 256 in 8 groups of 32, each with a 6-bit scale and minimum (llama.cpp's `Q4_K`).
+    Q4_K
+    /// Blocks of 256 in 16 groups of 16 with signed 8-bit scales and 6-bit values (`Q6_K`).
+    Q6_K
+}
+
+/// Values per block: 1 for the plain types.
+pub fn Dtype.block(d: Dtype) -> u64 {
+    match d {
+        .F32 => 1
+        .F16 => 1
+        .BF16 => 1
+        .Q4_K => 256
+        .Q6_K => 256
+        _ => 32
+    }
+}
+
+/// Bytes per block.
+pub fn Dtype.block_bytes(d: Dtype) -> u64 {
+    match d {
+        .F32 => 4
+        .F16 => 2
+        .BF16 => 2
+        .Q8_0 => 34
+        .Q4_0 => 18
+        .Q4_1 => 20
+        .Q5_0 => 22
+        .Q4_K => 144
+        .Q6_K => 210
+    }
+}
+
+/// Bytes that `count` values take; `count` must be a whole number of blocks.
+pub fn Dtype.bytes_for(d: Dtype, count: u64) -> u64 { count / d.block() * d.block_bytes() }
+
+/// `F16` or `BF16`.
+pub fn Dtype.is_half(d: Dtype) -> bool { d == .F16 || d == .BF16 }
+
+/// One of the block formats.
+pub fn Dtype.is_quantized(d: Dtype) -> bool { d.block() > 1 }
+
+/// Whether `Tensor.to_dtype` can produce this type. The others can only be read.
+pub fn Dtype.can_encode(d: Dtype) -> bool { d.block() == 1 || d == .Q8_0 || d == .Q4_0 }
+
+/// The lowercase name, as in `f16` or `q8_0`.
+pub fn Dtype.name(d: Dtype) -> str {
+    match d {
+        .F32 => "f32"
+        .F16 => "f16"
+        .BF16 => "bf16"
+        .Q8_0 => "q8_0"
+        .Q4_0 => "q4_0"
+        .Q4_1 => "q4_1"
+        .Q5_0 => "q5_0"
+        .Q4_K => "q4_k"
+        .Q6_K => "q6_k"
+    }
+}
+
+priv const DTYPES: [Dtype; 9] = [.F32, .F16, .BF16, .Q8_0, .Q4_0, .Q4_1, .Q5_0, .Q4_K, .Q6_K]
+
+/// The type called `name`, in any case: `f16`, `BF16`, `q4_0`.
+pub fn Dtype.parse(name: str) -> Option<Dtype> {
+    let lower = std.text.ascii_lower_str(name)
+    for d in DTYPES {
+        if d.name() == lower { return .Some(d) }
+    }
+    .None
+}
+
+/// The `f16` nearest to `x`, ties to even, as its bits. Too large becomes infinity.
+pub fn f16_bits(x: f32) -> u16 { std.f16.to_bits(x.to_f16()) }
+
+pub fn from_f16_bits(bits: u16) -> f32 { std.f16.from_bits(bits).to_f32() }
+
+/// The `bf16` nearest to `x`, ties to even, as its bits. A NaN stays a NaN of the same sign.
+pub fn bf16_bits(x: f32) -> u16 {
+    let b = x.to_bits()
+    if x.is_nan() { return ((b >> 16) | 0x40).to_u16() }
+    ((b + 0x7fff + ((b >> 16) & 1)) >> 16).to_u16()
+}
+
+pub fn from_bf16_bits(bits: u16) -> f32 { std.f32.from_bits(bits.to_u32() << 16) }
+
+priv fn u16_at(bytes: [u8], at: u64) -> u16 { bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8) }
+
+priv fn f16_at(bytes: [u8], at: u64) -> f32 { from_f16_bits(u16_at(bytes, at)) }
+
+priv fn push_u16(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte((v & 255).to_u8())
+    out.push_byte((v >> 8).to_u8())
+}
+
+/// Appends `src` encoded as `d`, whose blocks must divide `src.len()`.
+pub fn encode(d: Dtype, src: [f32], mut out: std.bytes.Bytes) requires d.can_encode() && src.len() % d.block() == 0 {
+    match d {
+        .F32 => { for x in src { out.push_u32_le(x.to_bits()) } }
+        .F16 => { for x in src { push_u16(mut out, f16_bits(x)) } }
+        .BF16 => { for x in src { push_u16(mut out, bf16_bits(x)) } }
+        .Q8_0 => { for b in 0..src.len() / 32 { encode_q8_0(src[32 * b..32 * b + 32], mut out) } }
+        .Q4_0 => { for b in 0..src.len() / 32 { encode_q4_0(src[32 * b..32 * b + 32], mut out) } }
+        _ => {}
+    }
+}
+
+/// llama.cpp's `quantize_row_q8_0_ref`: the largest magnitude becomes 127.
+priv fn encode_q8_0(x: [f32], mut out: std.bytes.Bytes) {
+    let top = 0.0f32
+    for v in x { top = std.f32.max(top, std.f32.abs(v)) }
+    let d = top / 127.0f32
+    let inverse = if d != 0.0f32 { 1.0f32 / d } else { 0.0f32 }
+    push_u16(mut out, f16_bits(d))
+    for v in x {
+        let q = std.f32.round(v * inverse).to_i32()
+        out.push_byte((q & 255).to_u8())
+    }
+}
+
+/// llama.cpp's `quantize_row_q4_0_ref`: the value of largest magnitude becomes -8.
+priv fn encode_q4_0(x: [f32], mut out: std.bytes.Bytes) {
+    let top = 0.0f32
+    let extreme = 0.0f32
+    for v in x {
+        if std.f32.abs(v) > top {
+            top = std.f32.abs(v)
+            extreme = v
+        }
+    }
+    let d = extreme / -8.0f32
+    let inverse = if d != 0.0f32 { 1.0f32 / d } else { 0.0f32 }
+    push_u16(mut out, f16_bits(d))
+    for j in 0..16 {
+        let low = std.num.min(15i32, (x[j] * inverse + 8.5f32).to_i32())
+        let high = std.num.min(15i32, (x[16 + j] * inverse + 8.5f32).to_i32())
+        out.push_byte((low | (high << 4)).to_u8())
+    }
+}
+
+/// Decodes `out.len()` values, a whole number of blocks, from the start of `src`.
+pub fn decode(d: Dtype, src: [u8], mut out: [f32]) requires out.len() % d.block() == 0 && src.len() >= d.bytes_for(out.len()) {
+    let n = out.len()
+    match d {
+        .F32 => { for i in 0..n { out[i] = std.f32.from_bits(std.bytes.load_u32_le(src, 4 * i)) } }
+        .F16 => decode_f16(src, mut out)
+        .BF16 => decode_bf16(src, mut out)
+        .Q8_0 => { for b in 0..n / 32 { decode_q8_0(src[34 * b..34 * b + 34], mut out[32 * b..32 * b + 32]) } }
+        .Q4_0 => { for b in 0..n / 32 { decode_q4_0(src[18 * b..18 * b + 18], mut out[32 * b..32 * b + 32]) } }
+        .Q4_1 => { for b in 0..n / 32 { decode_q4_1(src[20 * b..20 * b + 20], mut out[32 * b..32 * b + 32]) } }
+        .Q5_0 => { for b in 0..n / 32 { decode_q5_0(src[22 * b..22 * b + 22], mut out[32 * b..32 * b + 32]) } }
+        .Q4_K => { for b in 0..n / 256 { decode_q4_k(src[144 * b..144 * b + 144], mut out[256 * b..256 * b + 256]) } }
+        .Q6_K => { for b in 0..n / 256 { decode_q6_k(src[210 * b..210 * b + 210], mut out[256 * b..256 * b + 256]) } }
+    }
+}
+
+priv fn decode_q8_0(src: [u8], mut out: [f32]) {
+    let scale = f16_at(src, 0)
+    for j in 0..32 { out[j] = scale * src[2 + j].to_i8().to_f32() }
+}
+
+priv fn decode_q4_0(src: [u8], mut out: [f32]) {
+    let scale = f16_at(src, 0)
+    for j in 0..16 {
+        let q = src[2 + j]
+        out[j] = scale * ((q & 15).to_i32() - 8).to_f32()
+        out[16 + j] = scale * ((q >> 4).to_i32() - 8).to_f32()
+    }
+}
+
+priv fn decode_q4_1(src: [u8], mut out: [f32]) {
+    let (scale, low) = (f16_at(src, 0), f16_at(src, 2))
+    for j in 0..16 {
+        let q = src[4 + j]
+        out[j] = std.f32.fma(scale, (q & 15).to_f32(), low)
+        out[16 + j] = std.f32.fma(scale, (q >> 4).to_f32(), low)
+    }
+}
+
+/// The fifth bit of value `j` is bit `j` of the 32-bit word after the scale.
+priv fn decode_q5_0(src: [u8], mut out: [f32]) {
+    let scale = f16_at(src, 0)
+    let high = std.bytes.load_u32_le(src, 2)
+    for j in 0..16 {
+        let q = src[6 + j].to_u32()
+        let first = (q & 15) | (((high >> j.to_u32()) << 4) & 16)
+        let second = (q >> 4) | ((high >> (j.to_u32() + 12)) & 16)
+        out[j] = scale * (first.to_i32() - 16).to_f32()
+        out[16 + j] = scale * (second.to_i32() - 16).to_f32()
+    }
+}
+
+priv fn decode_f16(src: [u8], mut out: [f32]) {
+    let n = out.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.f16x8.to_f32(std.simd.f16x8.load(src, 2 * i))
+        std.simd.f32x8.store_slice(v, mut out, i)
+        i += 8
+    }
+    while i < n {
+        out[i] = f16_at(src, 2 * i)
+        i += 1
+    }
+}
+
+priv fn decode_bf16(src: [u8], mut out: [f32]) {
+    let n = out.len()
+    let i: u64 = 0
+    // Widening puts each value's bits in the top half of a 32-bit lane; the round trip through
+    // `scratch` reads those bits back as floats.
+    let scratch = Vec.filled<u8>(32, 0)
+    while i + 8 <= n {
+        let wide = std.simd.i32x8.widen_i16(std.simd.i16x8.load(src, 2 * i)) << std.simd.i32x8.splat(16i32)
+        std.simd.i32x8.store(wide, mut scratch, 0)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load(scratch, 0), mut out, i)
+        i += 8
+    }
+    while i < n {
+        out[i] = from_bf16_bits(u16_at(src, 2 * i))
+        i += 1
+    }
+}
+
+/// llama.cpp's `get_scale_min_k4`: the 6-bit scale and minimum of group `j`.
+priv fn scale_min_k4(j: u64, q: [u8]) -> (f32, f32) {
+    if j < 4 { return ((q[j] & 63).to_f32(), (q[j + 4] & 63).to_f32()) }
+    let scale = (q[j + 4] & 15) | ((q[j - 4] >> 6) << 4)
+    let low = (q[j + 4] >> 4) | ((q[j] >> 6) << 4)
+    (scale.to_f32(), low.to_f32())
+}
+
+/// One `Q4_K` block: `d`, `dmin`, 12 bytes of scales, 128 bytes of 4-bit values.
+priv fn decode_q4_k(src: [u8], mut out: [f32]) {
+    let (d, dmin) = (f16_at(src, 0), f16_at(src, 2))
+    let scales = src[4..16]
+    let q = src[16..144]
+    for group in 0..4 {
+        let (s1, m1) = scale_min_k4(2 * group, scales)
+        let (s2, m2) = scale_min_k4(2 * group + 1, scales)
+        for l in 0..32 {
+            let byte = q[32 * group + l]
+            out[64 * group + l] = d * s1 * (byte & 15).to_f32() - dmin * m1
+            out[64 * group + 32 + l] = d * s2 * (byte >> 4).to_f32() - dmin * m2
+        }
+    }
+}
+
+/// One `Q6_K` block: 128 bytes of low 4 bits, 64 of high 2 bits, 16 signed scales, then `d`.
+priv fn decode_q6_k(src: [u8], mut out: [f32]) {
+    let d = f16_at(src, 208)
+    for half in 0..2 {
+        let (ql, qh, sc) = (64 * half, 128 + 32 * half, 192 + 8 * half)
+        for l in 0..32 {
+            let s = sc + l / 16
+            let h = src[qh + l].to_i32()
+            let low_a = src[ql + l].to_i32()
+            let low_b = src[ql + l + 32].to_i32()
+            let q1 = ((low_a & 15) | ((h & 3) << 4)) - 32
+            let q2 = ((low_b & 15) | (((h >> 2) & 3) << 4)) - 32
+            let q3 = ((low_a >> 4) | (((h >> 4) & 3) << 4)) - 32
+            let q4 = ((low_b >> 4) | (((h >> 6) & 3) << 4)) - 32
+            let base = 128 * half + l
+            out[base] = d * src[s].to_i8().to_f32() * q1.to_f32()
+            out[base + 32] = d * src[s + 2].to_i8().to_f32() * q2.to_f32()
+            out[base + 64] = d * src[s + 4].to_i8().to_f32() * q3.to_f32()
+            out[base + 96] = d * src[s + 6].to_i8().to_f32() * q4.to_f32()
+        }
+    }
+}
+
+/// The stored matrix: rows and values per row. A tensor of rank other than 2 is one row per
+/// last-dimension slice; a transposed one stores the rows of its transpose.
+pub fn Tensor.stored_shape(t: Tensor) -> (u64, u64) {
+    let n = numel(t.shape)
+    let last = last_dim(t.shape)
+    if t.transposed { return (t.shape[1], t.shape[0]) }
+    if last == 0 { return (0, 0) }
+    (n / last, last)
+}
+
+/// Bytes of memory the values take.
+pub fn Tensor.memory(t: Tensor) -> u64 { if t.dtype == .F32 { 4 * t.data.len() } else { t.packed.len() } }
+
+/// A tensor of `shape` whose values are already encoded as `dtype`: the rows of the 2-D
+/// transpose if `transposed`. Fails unless `packed` holds exactly that many whole blocks.
+pub fn Tensor.from_packed(shape: [u64], dtype: Dtype, move packed: Vec<u8>, transposed: bool) -> Tensor fails { ShapeError } {
+    if dtype == .F32 { fail ShapeError.Invalid { op: "from_packed needs an encoded type", shape: shape.to_vec() } }
+    let t = Tensor { shape: shape.to_vec(), data: [], dtype, packed: [], transposed }
+    if transposed && shape.len() != 2 { fail ShapeError.Invalid { op: "only a matrix can be stored transposed", shape: shape.to_vec() } }
+    let (rows, columns) = t.stored_shape()
+    if columns % dtype.block() != 0 { fail ShapeError.Invalid { op: "rows of ${dtype.name()} need whole blocks of ${dtype.block()}", shape: shape.to_vec() } }
+    if packed.len() != rows * dtype.bytes_for(columns) { fail ShapeError.Mismatch { op: "${dtype.name()} bytes", left: shape.to_vec(), right: [packed.len()] } }
+    t.packed = move packed
+    t
+}
+
+/// Decodes stored row `r` into `out`, which holds one row (`stored_shape().1` values).
+pub fn Tensor.decode_row(t: Tensor, r: u64, mut out: [f32]) {
+    let columns = out.len()
+    if t.dtype == .F32 {
+        for i in 0..columns { out[i] = t.data[r * columns + i] }
+        return
+    }
+    let size = t.dtype.bytes_for(columns)
+    decode(t.dtype, t.packed[r * size..(r + 1) * size], mut out)
+}
+
+/// The values as an ordinary `F32` tensor.
+pub fn Tensor.to_f32(t: Tensor) -> Tensor {
+    if t.dtype == .F32 { return t.clone() }
+    let (rows, columns) = t.stored_shape()
+    let flat = Vec.filled<f32>(rows * columns, 0.0f32)
+    for r in 0..rows { t.decode_row(r, mut flat[r * columns..(r + 1) * columns]) }
+    if t.transposed { return Tensor { shape: t.shape.clone(), data: swap_dims([rows, columns], flat, 0, 1) } }
+    Tensor { shape: t.shape.clone(), data: flat }
+}
+
+/// The values stored as `dtype`, by rows of the 2-D transpose if `transposed`. Converting from
+/// one encoded type to another goes through `f32`, one row at a time. Fails if `dtype` can't
+/// be written, or if a row isn't a whole number of blocks.
+pub fn Tensor.to_dtype(t: Tensor, dtype: Dtype, transposed: bool) -> Tensor fails { ShapeError } {
+    if !dtype.can_encode() { fail ShapeError.Stored { op: "to_dtype", dtype } }
+    if transposed && t.shape.len() != 2 { fail ShapeError.Invalid { op: "only a matrix can be stored transposed", shape: t.shape.clone() } }
+    if dtype == t.dtype && transposed == t.transposed { return t.clone() }
+    if dtype == .F32 {
+        let plain = t.to_f32()
+        if !transposed { return plain }
+        fail ShapeError.Invalid { op: "f32 is never stored transposed", shape: t.shape.clone() }
+    }
+    let want = Tensor { shape: t.shape.clone(), data: [], dtype, packed: [], transposed }
+    let (rows, columns) = want.stored_shape()
+    if columns % dtype.block() != 0 { fail ShapeError.Invalid { op: "rows of ${dtype.name()} need whole blocks of ${dtype.block()}", shape: t.shape.clone() } }
+    let out = std.bytes.Bytes.with_capacity(rows * dtype.bytes_for(columns))
+    let row = Vec.filled<f32>(columns, 0.0f32)
+    if transposed == t.transposed {
+        for r in 0..rows {
+            t.decode_row(r, mut row)
+            encode(dtype, row, mut out)
+        }
+    } else {
+        // The rows wanted are the columns of the stored ones.
+        let plain = t.to_f32()
+        let flat = if transposed { swap_dims(plain.shape, plain.data, 0, 1) } else { plain.data }
+        for r in 0..rows { encode(dtype, flat[r * columns..(r + 1) * columns], mut out) }
+    }
+    want.packed = std.bytes.Bytes.into_vec(move out)
+    want
+}

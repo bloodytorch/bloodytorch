@@ -1,0 +1,170 @@
+/// Multi-head scaled dot-product attention, with optional rotary positions, shared key and value
+/// heads, and caching.
+namespace torch.models
+
+/// Attention from one sequence to another, or to itself.
+pub struct Attention {
+    priv query: torch.nn.Linear
+    priv key: torch.nn.Linear
+    priv value: torch.nn.Linear
+    priv out: torch.nn.Linear
+    priv heads: u64
+    priv kv_heads: u64
+    /// The base for rotary positions.
+    priv rotary: Option<f32>
+    priv drop: torch.nn.Dropout
+}
+
+pub fn Attention.new(mut p: torch.Params, name: str, c: TransformerConfig, mut rng: std.rand.Rng) -> Attention requires c.is_valid() {
+    let kv_heads = c.kv_heads ?? c.heads
+    let kv_width = c.width / c.heads * kv_heads
+    let query = normal_linear(mut p, "${name}.query", c.width, c.width, c.bias, mut rng)
+    let key = normal_linear(mut p, "${name}.key", c.width, kv_width, c.bias, mut rng)
+    let value = normal_linear(mut p, "${name}.value", c.width, kv_width, c.bias, mut rng)
+    let out = normal_linear(mut p, "${name}.out", c.width, c.width, c.bias, mut rng)
+    let rotary: Option<f32> = match c.positions {
+        .Rotary(base) => .Some(base)
+        .Learned => .None
+    }
+    Attention { query, key, value, out, heads: c.heads, kv_heads, rotary, drop: torch.nn.Dropout.new(c.dropout) }
+}
+
+/// Which positions of the attended sequence each query may see.
+pub struct AttentionMask {
+    /// Hide positions after the query's own. Only for attention from a sequence to itself.
+    pub causal: bool = false
+    /// One entry per position of the attended `[batch, time]`, false for padding. Empty keeps all.
+    pub keep: Vec<bool> = []
+}
+
+/// `[batch, time, width]` to `[batch, heads, time, width / heads]`.
+priv fn split_heads(mut t: torch.Tape, x: torch.Var, heads: u64) -> torch.Var fails { torch.ShapeError } {
+    let shape = t.shape(x).to_vec()
+    let split = t.reshape(x, [shape[0].to_i64(), shape[1].to_i64(), heads.to_i64(), (shape[2] / heads).to_i64()])?
+    t.transpose(split, 1, 2)?
+}
+
+/// `split_heads` after `map`.
+priv fn project(map: torch.nn.Linear, mut t: torch.Tape, x: torch.Var, heads: u64) -> torch.Var fails { torch.ShapeError } {
+    let y = map.forward(mut t, x)?
+    split_heads(mut t, y, heads)?
+}
+
+/// Lets each position of `x` read from `source`; pass `x` twice for self-attention. Both are
+/// `[batch, time, width]` and may differ in time. A query that `mask` hides everything from gets
+/// zeros, plus the output layer's bias.
+pub fn Attention.forward(a: Attention, mut t: torch.Tape, x: torch.Var, source: torch.Var, mask: AttentionMask) -> torch.Var fails { torch.ShapeError } {
+    if t.shape(x).len() != 3 || t.shape(source).len() != 3 || t.shape(x)[0] != t.shape(source)[0] { fail torch.ShapeError.Mismatch { op: "attention", left: t.shape(x).to_vec(), right: t.shape(source).to_vec() } }
+    let q = project(a.query, mut t, x, a.heads)?
+    let k = project(a.key, mut t, source, a.kv_heads)?
+    let v = project(a.value, mut t, source, a.kv_heads)?
+    if a.rotary is .Some(base) {
+        q = t.rotary(q, 0, base)?
+        k = t.rotary(k, 0, base)?
+    }
+    attend(a, mut t, q, k, v, mask)?
+}
+
+/// Causal self-attention that continues from the keys and values in `cache`.
+priv fn attend_cached(a: Attention, mut t: torch.Tape, x: torch.Var, mut cache: torch.Cache) -> torch.Var fails { torch.ShapeError } {
+    let start = cache.len()
+    let q = project(a.query, mut t, x, a.heads)?
+    let k = project(a.key, mut t, x, a.kv_heads)?
+    let v = project(a.value, mut t, x, a.kv_heads)?
+    if a.rotary is .Some(base) {
+        q = t.rotary(q, start, base)?
+        k = t.rotary(k, start, base)?
+    }
+    if cache.next_held(mut t) is .Some(past) { k = t.cat([past, k], 2)? }
+    if cache.next_held(mut t) is .Some(past) { v = t.cat([past, v], 2)? }
+    cache.keep(k)
+    cache.keep(v)
+    attend(a, mut t, q, k, v, AttentionMask { causal: true })?
+}
+
+/// Attention to `memory`, needed only until its keys and values are in `cache`.
+priv fn attend_memory(a: Attention, mut t: torch.Tape, x: torch.Var, memory: Option<torch.Var>, mask: AttentionMask, mut cache: torch.Cache) -> torch.Var fails { torch.ShapeError } {
+    let q = project(a.query, mut t, x, a.heads)?
+    let old_k = cache.next_held(mut t)
+    let old_v = cache.next_held(mut t)
+    let k = match old_k {
+        .Some(past) => past
+        .None => project(a.key, mut t, require_memory(t, x, memory)?, a.kv_heads)?
+    }
+    let v = match old_v {
+        .Some(past) => past
+        .None => project(a.value, mut t, require_memory(t, x, memory)?, a.kv_heads)?
+    }
+    cache.keep(k)
+    cache.keep(v)
+    attend(a, mut t, q, k, v, mask)?
+}
+
+priv fn require_memory(t: torch.Tape, x: torch.Var, memory: Option<torch.Var>) -> torch.Var fails { torch.ShapeError } {
+    let .Some(m) = memory else { fail torch.ShapeError.Invalid { op: "decoder needs memory", shape: t.shape(x).to_vec() } }
+    if t.shape(m).len() != 3 || t.shape(m)[0] != t.shape(x)[0] { fail torch.ShapeError.Mismatch { op: "memory", left: t.shape(x).to_vec(), right: t.shape(m).to_vec() } }
+    m
+}
+
+/// For each of `[batch, queries]`, whether `mask` hides every key from it. Empty if `mask` has no
+/// padding: a causal query always sees at least itself.
+priv fn blind_queries(mask: AttentionMask, batch: u64, queries: u64, keys: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    if mask.keep.is_empty() { return out }
+    for b in 0..batch {
+        for q in 0..queries {
+            let seen = if mask.causal { q + keys - queries + 1 } else { keys }
+            out.push(!mask.keep[b * keys..b * keys + seen].to_vec().contains(true))
+        }
+    }
+    out
+}
+
+/// Attention between split heads, joined back into `[batch, queries, width]`.
+priv fn attend(a: Attention, mut t: torch.Tape, q: torch.Var, k: torch.Var, v: torch.Var, mask: AttentionMask) -> torch.Var fails { torch.ShapeError } {
+    let qs = t.shape(q).to_vec()
+    let batch = qs[0]
+    let queries = qs[2]
+    let keys = t.shape(k)[2]
+    if !mask.keep.is_empty() && mask.keep.len() != batch * keys { fail torch.ShapeError.Mismatch { op: "attention mask", left: [batch, keys], right: [mask.keep.len()] } }
+    let all_k = t.repeat_heads(k, a.heads / a.kv_heads)?
+    let all_v = t.repeat_heads(v, a.heads / a.kv_heads)?
+    let kt = t.transpose(all_k, 2, 3)?
+    let raw = t.matmul(q, kt)?
+    let scores = t.scale(raw, 1.0f32 / qs[3].to_f32().sqrt())
+    if mask.causal { scores = t.causal_mask(scores)? }
+    // One entry per query of `[batch, queries]`, for those that can't see any key.
+    let blind = blind_queries(mask, batch, queries, keys)
+    let any_blind = blind.contains(true)
+    if !mask.keep.is_empty() {
+        let keep = Vec.with_capacity<bool>(batch * a.heads * queries * keys)
+        for b in 0..batch {
+            for _h in 0..a.heads {
+                for row in 0..queries {
+                    for i in 0..keys { keep.push(mask.keep[b * keys + i] || blind[b * queries + row]) }
+                }
+            }
+        }
+        scores = t.mask(scores, move keep)?
+    }
+    let soft = t.softmax(scores)?
+    if any_blind {
+        // Softmax over no keys at all would be NaN. Those rows kept their scores instead, and
+        // weigh nothing here, which also makes their gradients zero.
+        let shown = Vec.with_capacity<f32>(batch * a.heads * queries * keys)
+        for b in 0..batch {
+            for _h in 0..a.heads {
+                for row in 0..queries {
+                    for _i in 0..keys { shown.push(if blind[b * queries + row] { 0.0f32 } else { 1.0f32 }) }
+                }
+            }
+        }
+        let by = t.leaf(torch.Tensor.from_vec([batch, a.heads, queries, keys], move shown)?)
+        soft = t.mul(soft, by)?
+    }
+    let weights = a.drop.forward(mut t, soft)?
+    let mixed = t.matmul(weights, all_v)?
+    let by_time = t.transpose(mixed, 1, 2)?
+    let joined = t.reshape(by_time, [batch.to_i64(), queries.to_i64(), (a.heads * qs[3]).to_i64()])?
+    a.out.forward(mut t, joined)?
+}

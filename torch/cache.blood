@@ -1,0 +1,71 @@
+/// State a sequence model keeps between calls, so that generating a token processes one position
+/// instead of the whole text.
+namespace torch
+
+/// Attention keys and values, or a recurrent network's state, after `len()` time steps. Each call
+/// to a model reads the entries in a fixed order and lists their replacements in the same order.
+pub struct Cache {
+    priv entries: Vec<Tensor>
+    priv pending: Vec<Var>
+    priv cursor: u64
+    priv length: u64
+    /// How the entries are kept between calls.
+    priv dtype: Dtype = .F32
+}
+
+pub fn Cache.new() -> Cache { Cache { entries: [], pending: [], cursor: 0, length: 0 } }
+
+/// A cache that keeps its entries as `F16` or `BF16` between calls, which halves its memory.
+/// Layers still get `f32` values.
+pub fn Cache.with_dtype(dtype: Dtype) -> Cache requires dtype.is_half() || dtype == .F32 { Cache { entries: [], pending: [], cursor: 0, length: 0, dtype } }
+
+/// How the entries are kept.
+pub fn Cache.dtype(c: Cache) -> Dtype { c.dtype }
+
+/// Bytes the kept entries take.
+pub fn Cache.memory(c: Cache) -> u64 {
+    let n: u64 = 0
+    for e in c.entries { n += e.memory() }
+    n
+}
+
+/// `t` as `dtype`, which is `F32` or half precision, so converting can't fail.
+priv fn kept_as(t: Tensor, dtype: Dtype) -> Tensor {
+    // A lazy tape's values are empty: an executor such as `torch.cuda` keeps them instead.
+    if dtype == .F32 || t.dtype != .F32 || t.data.len() != numel(t.shape) { return t.clone() }
+    let out = std.bytes.Bytes.with_capacity(2 * t.data.len())
+    encode(dtype, t.data, mut out)
+    Tensor { shape: t.shape.clone(), data: [], dtype, packed: std.bytes.Bytes.into_vec(move out) }
+}
+
+/// Time steps processed so far.
+pub fn Cache.len(c: Cache) -> u64 { c.length }
+
+/// The nodes of the current tape that `commit` will keep. Entry `i` is `Op.Held(i)` on the next.
+pub fn Cache.pending(c: Cache) -> [Var] { c.pending.view_of() }
+
+/// Keeps what the model computed on `t` for the next call, which is `steps` later.
+pub fn Cache.commit(mut c: Cache, t: Tape, steps: u64) {
+    c.entries = [kept_as(t.value(v), c.dtype) for v in c.pending]
+    c.length += steps
+    c.begin()
+}
+
+/// Forgets an unfinished call.
+pub fn Cache.begin(mut c: Cache) {
+    c.pending.clear()
+    c.cursor = 0
+}
+
+/// For layers: the next entry as a leaf of `t`, or `None` before the first `commit`.
+pub fn Cache.next_held(mut c: Cache, mut t: Tape) -> Option<Var> {
+    let slot = c.cursor
+    c.cursor += 1
+    if slot >= c.entries.len() { return .None }
+    let value = if c.entries[slot].dtype == .F32 { c.entries[slot].clone() } else { c.entries[slot].to_f32() }
+    .Some(hold(mut t, slot, move value))
+}
+
+/// For layers: makes `v` the next entry that `commit` keeps. Keep entries in the order that
+/// `next_held` returns them.
+pub fn Cache.keep(mut c: Cache, v: Var) { c.pending.push(v) }

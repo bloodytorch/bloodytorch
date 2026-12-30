@@ -1,0 +1,109 @@
+namespace torch.nn
+
+/// A module of a `TransformerCase`.
+priv enum TransformerModule {
+    EncoderLayer { m: TransformerEncoderLayer }
+    DecoderLayer { m: TransformerDecoderLayer }
+    Encoder { m: TransformerEncoder }
+    Decoder { m: TransformerDecoder }
+    Whole { m: Transformer }
+}
+
+priv fn build_transformer_case(c: TransformerCase, mut p: torch.Params) -> TransformerModule {
+    let rng = std.rand.seeded(2)
+    let activation: torch.Activation = if c.gelu { .Gelu } else { .Relu }
+    let o = TransformerLayerOptions { dim_feedforward: c.dim_feedforward, dropout: 0.0f32, activation, batch_first: c.batch_first, norm_first: c.norm_first, bias: c.bias }
+    if c.kind == "encoder layer" { return .EncoderLayer(TransformerEncoderLayer.new(mut p, "model", c.d_model, c.nhead, mut rng, o)) }
+    if c.kind == "decoder layer" { return .DecoderLayer(TransformerDecoderLayer.new(mut p, "model", c.d_model, c.nhead, mut rng, o)) }
+    if c.kind == "encoder" { return .Encoder(TransformerEncoder.new(mut p, "model", c.d_model, c.nhead, c.encoder_layers, mut rng, o, c.final_norm)) }
+    if c.kind == "decoder" { return .Decoder(TransformerDecoder.new(mut p, "model", c.d_model, c.nhead, c.decoder_layers, mut rng, o, c.final_norm)) }
+    let whole = TransformerOptions { d_model: c.d_model, nhead: c.nhead, num_encoder_layers: c.encoder_layers, num_decoder_layers: c.decoder_layers, layer: o }
+    .Whole(Transformer.new(mut p, "model", mut rng, whole))
+}
+
+priv fn sequence_masks(causal: bool, time: u64, padding: [bool]) -> SequenceMasks {
+    let mask: AttnMask = if causal { .Add { values: Transformer.generate_square_subsequent_mask(time) } } else { .None }
+    SequenceMasks { mask, key_padding_mask: padding.to_vec() }
+}
+
+/// What is wrong with the first part of the case that differs from PyTorch, or `None`.
+priv fn transformer_mismatch(c: TransformerCase) -> Option<str> fails { torch.ShapeError, torch.io.CheckpointError } {
+    let p = torch.Params.new()
+    let module = build_transformer_case(c, mut p)
+    if [p.name(i).to_owned() for i in 0..p.len()] != c.names { return .Some("${c.name}: names ${[p.name(i).to_owned() for i in 0..p.len()]}") }
+    torch.io.load_bytes_with_layout(mut p, unhex(c.file), .OutputsInputs)?
+    let t = p.training_tape(1)
+    let inputs = [leaf_of(mut t, a)? for a in c.inputs]
+    let time_dim: u64 = if c.inputs[0].shape.len() == 2 { 0 } else if c.batch_first { 1 } else { 0 }
+    let first_time = c.inputs[0].shape[time_dim]
+    let second_time = if inputs.len() > 1 { c.inputs[1].shape[time_dim] } else { 0 }
+    let out = match module {
+        .EncoderLayer(m) => m.forward(mut t, inputs[0], sequence_masks(c.src_causal, first_time, c.src_padding))?
+        .Encoder(m) => m.forward(mut t, inputs[0], sequence_masks(c.src_causal, first_time, c.src_padding))?
+        .DecoderLayer(m) => m.forward(mut t, inputs[0], inputs[1], sequence_masks(c.tgt_causal, first_time, c.tgt_padding), sequence_masks(false, second_time, c.memory_padding))?
+        .Decoder(m) => m.forward(mut t, inputs[0], inputs[1], sequence_masks(c.tgt_causal, first_time, c.tgt_padding), sequence_masks(false, second_time, c.memory_padding))?
+        .Whole(m) => m.forward(mut t, inputs[0], inputs[1], sequence_masks(c.src_causal, first_time, c.src_padding), sequence_masks(c.tgt_causal, second_time, c.tgt_padding), sequence_masks(false, first_time, c.memory_padding))?
+    }
+    let got = t.value(out)
+    if got.shape != c.result.shape || !close_to(got.data, c.result.data) { return .Some("${c.name}: result is ${got.shape} ${got.data}, want ${c.result.shape} ${c.result.data}") }
+    let loss = weighted_sum(mut t, [out], [c.upstream.clone()])?
+    t.backward(loss)?
+    let vars = [torch.Var { id: i } for i in 0..p.len()]
+    vars.append_copy(inputs)
+    for i in 0..vars.len() {
+        let g = t.grad(vars[i])
+        let zeros = g.is_empty() && largest(c.grads[i]) == 0.0f32
+        if !zeros && !close_to(g, c.grads[i]) { return .Some("${c.name}: gradient of ${if i < p.len() { p.name(i).to_owned() } else { "input" }} is ${g.to_vec()}, want ${c.grads[i]}") }
+    }
+    .None
+}
+
+test "the transformer layers, stacks and whole model load PyTorch's weights and give its outputs and gradients" {
+    let cases = transformer_cases()
+    assert cases.len() >= 11
+    for c in cases {
+        let wrong = transformer_mismatch(c)?
+        if wrong is .Some(why) { dbg(why.clone()) }
+        assert wrong.is_none()
+    }
+}
+
+test "the transformer layers have PyTorch's defaults: ReLU, normalization after, dropout 0.1 and 2048 inner units" {
+    let o = TransformerLayerOptions {}
+    assert o == TransformerLayerOptions { dim_feedforward: 2048, dropout: 0.1f32, activation: .Relu, layer_norm_eps: 0.00001f32, batch_first: false, norm_first: false, bias: true }
+    let whole = TransformerOptions {}
+    assert whole.d_model == 512 && whole.nhead == 8 && whole.num_encoder_layers == 6 && whole.num_decoder_layers == 6 && whole.layer == o
+    let blank = torch.Params.blank()
+    let rng = std.rand.seeded(1)
+    let _ = Transformer.new(mut blank, "t", mut rng)
+    assert blank.len() == 6 * 12 + 2 + 6 * 18 + 2
+    assert blank.name(0) == "t.encoder.layers.0.self_attn.in_proj_weight" && blank.value(4).shape == [2048, 512]
+    assert blank.name(blank.len() - 1) == "t.decoder.norm.bias"
+}
+
+test "every layer of a stack starts as a copy of the first, and a Transformer starts Xavier uniform" {
+    let rng = std.rand.seeded(4)
+    let p = torch.Params.new()
+    let _ = TransformerEncoder.new(mut p, "e", 8, 2, 3, mut rng, TransformerLayerOptions { dim_feedforward: 16 })
+    let per_layer = p.len() / 3
+    for i in 0..per_layer {
+        assert p.value(i).data == p.value(per_layer + i).data && p.value(i).data == p.value(2 * per_layer + i).data
+    }
+    let q = torch.Params.new()
+    let _ = Transformer.new(mut q, "t", mut rng, TransformerOptions { d_model: 8, nhead: 2, num_encoder_layers: 1, num_decoder_layers: 1, layer: TransformerLayerOptions { dim_feedforward: 16 } })
+    for k in 0..q.len() {
+        let shape = q.value(k).shape.clone()
+        if shape.len() < 2 { continue }
+        let bound = (6.0f32 / (shape[0] + shape[1]).to_f32()).sqrt()
+        assert largest(q.value(k).data) <= bound && largest(q.value(k).data) > 0.7f32 * bound
+    }
+    // The norms start at 1 and 0, and the biases of the attention at 0.
+    assert q.name(1) == "t.encoder.layers.0.self_attn.in_proj_bias" && largest(q.value(1).data) == 0.0f32
+}
+
+test "generate_square_subsequent_mask is PyTorch's: minus infinity above the diagonal" {
+    let m = Transformer.generate_square_subsequent_mask(3)
+    let inf = -std.f32.INFINITY
+    assert m.shape == [3, 3] && m.data == [0.0f32, inf, inf, 0.0f32, 0.0f32, inf, 0.0f32, 0.0f32, 0.0f32]
+    assert Transformer.generate_square_subsequent_mask(0).data.is_empty()
+}

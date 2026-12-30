@@ -1,0 +1,122 @@
+/// Settings shared by `Encoder`, `Decoder` and `Transformer`.
+namespace torch.models
+
+/// Where a block normalizes: `Before` each part, with one more at the end of the stack, trains
+/// more steadily; `After` adding each part's result is the original 2017 design.
+@derive(Copy, Eq, Show)
+pub enum NormOrder { Before, After }
+
+@derive(Copy, Eq, Show)
+pub enum NormKind { Layer, Rms }
+
+/// How a model knows where each token is.
+@derive(Copy, Eq, Show)
+pub enum Positions {
+    /// A learned vector for each position, added to the input.
+    Learned
+    /// Queries and keys are rotated by an angle that depends on position. `base` is usually 10000.
+    Rotary { base: f32 }
+}
+
+/// A mixture of experts in place of each feed-forward network.
+@derive(Copy, Eq, Show)
+pub struct Experts {
+    pub count: u64
+    /// How many experts process each token.
+    pub top_k: u64
+    /// Weight of the training penalty for using some experts more than others.
+    pub balance: f32 = 0.01f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct TransformerConfig {
+    pub width: u64
+    /// Must divide `width`.
+    pub heads: u64
+    pub layers: u64
+    /// The longest sequence.
+    pub context: u64
+    /// Inner width of the feed-forward networks; `None` is four times `width`.
+    pub inner: Option<u64> = .None
+    pub activation: torch.Activation = .Gelu
+    pub norm: NormOrder = .Before
+    pub norm_kind: NormKind = .Layer
+    pub norm_eps: f32 = 0.00001f32
+    /// `Rotary` needs an even `width / heads`. It applies to self-attention.
+    pub positions: Positions = .Learned
+    /// Grouped-query attention: this many key and value heads, each shared by several query heads.
+    /// Must divide `heads`; `None` is `heads`.
+    pub kv_heads: Option<u64> = .None
+    /// Multiply the feed-forward activations by a second linear map; with `Silu` this is SwiGLU.
+    pub gated: bool = false
+    /// Whether the linear layers inside blocks have a bias.
+    pub bias: bool = true
+    /// Chance of dropping each embedding, attention weight and part output during training.
+    pub dropout: f32 = 0.0f32
+    pub experts: Option<Experts> = .None
+}
+
+/// Whether the sizes fit together as described on each field.
+pub fn TransformerConfig.is_valid(c: TransformerConfig) -> bool {
+    if c.width == 0 || c.heads == 0 || c.width % c.heads != 0 || c.context == 0 { return false }
+    if !(c.dropout >= 0.0f32 && c.dropout < 1.0f32) { return false }
+    if c.positions is .Rotary(_) && c.width / c.heads % 2 != 0 { return false }
+    if c.inner is .Some(n) && n == 0 { return false }
+    if c.kv_heads is .Some(n) && (n == 0 || c.heads % n != 0) { return false }
+    if c.experts is .Some(e) && (e.top_k == 0 || e.top_k > e.count) { return false }
+    true
+}
+
+priv fn inner_width(c: TransformerConfig) -> u64 { c.inner ?? 4 * c.width }
+
+priv enum Norm { Layer { n: torch.nn.LayerNorm }, Rms { n: torch.nn.RMSNorm } }
+
+priv fn new_norm(mut p: torch.Params, name: str, c: TransformerConfig) -> Norm {
+    match c.norm_kind {
+        .Layer => .Layer(torch.nn.LayerNorm.new(mut p, name, [c.width], c.norm_eps))
+        .Rms => .Rms(torch.nn.RMSNorm.new(mut p, name, [c.width], c.norm_eps))
+    }
+}
+
+priv fn normalize(norm: Norm, mut t: torch.Tape, x: torch.Var) -> torch.Var fails { torch.ShapeError } {
+    match norm {
+        .Layer(n) => n.forward(mut t, x)?
+        .Rms(n) => n.forward(mut t, x)?
+    }
+}
+
+/// The norm after the last block, which only `Before` needs.
+priv fn new_out_norm(mut p: torch.Params, name: str, c: TransformerConfig) -> Option<Norm> { if c.norm is .Before { .Some(new_norm(mut p, name, c)) } else { .None } }
+
+/// One part of a block's input: normalized now if the order is `Before`.
+priv fn part_input(norm: Norm, order: NormOrder, mut t: torch.Tape, x: torch.Var) -> torch.Var fails { torch.ShapeError } {
+    match order {
+        .Before => normalize(norm, mut t, x)?
+        .After => x
+    }
+}
+
+/// Adds a part's result to what it started from, then normalizes if the order is `After`.
+priv fn part_output(norm: Norm, order: NormOrder, mut t: torch.Tape, x: torch.Var, result: torch.Var) -> torch.Var fails { torch.ShapeError } {
+    let total = t.add(x, result)?
+    match order {
+        .Before => total
+        .After => normalize(norm, mut t, total)?
+    }
+}
+
+/// The table of learned position vectors, if the model has one.
+priv fn new_positions(mut p: torch.Params, name: str, c: TransformerConfig, mut rng: std.rand.Rng) -> Option<torch.nn.Embedding> { if c.positions is .Learned { .Some(torch.nn.Embedding.new(mut p, name, c.context, c.width, mut rng)) } else { .None } }
+
+/// Prepares `[batch, time, width]`, whose first step is number `start`, for the first block.
+priv fn add_positions(positions: Option<torch.nn.Embedding>, drop: torch.nn.Dropout, context: u64, mut t: torch.Tape, op: str, x: torch.Var, start: u64) -> torch.Var fails { torch.ShapeError } {
+    let shape = t.shape(x).to_vec()
+    if shape.len() != 3 || start + shape[1] > context { fail torch.ShapeError.Invalid { op: op.clone(), shape } }
+    let h = x
+    if positions is .Some(e) {
+        let ids = [start + i for i in 0..shape[1]]
+        let pos = e.forward(mut t, ids)?
+        h = t.add(x, pos)?
+    }
+    drop.forward(mut t, h)?
+}

@@ -1,0 +1,306 @@
+/// Saving and loading parameters as `.safetensors`: an 8-byte little-endian header length, a JSON
+/// header giving each tensor's type, shape and byte range, then the raw little-endian values.
+///
+/// Linear weights are `[outputs, inputs]`, as in PyTorch. Files from before that have them the
+/// other way round, and nothing in them says so. New files are therefore marked, and a file
+/// without a mark is refused if it holds a square matrix, which would otherwise load wrongly:
+/// the shapes of all other linear weights give them away.
+///
+/// `RNN` and `LSTM` have PyTorch's names, two biases and its order of gates. Files from before that,
+/// with or without a mark, have other names, by which `load` refuses them and `load_old` knows how to
+/// convert them.
+namespace torch.io
+
+/// The version of the names and layouts that files are written in, in their metadata. Raise it
+/// with any change that could make an older file load wrongly.
+priv const VERSION: str = "2"
+
+/// Why a checkpoint was refused.
+@derive(Eq, Show)
+pub enum CheckpointError {
+    /// The file isn't valid `.safetensors`.
+    Malformed { why: str }
+    /// The model has a parameter that the file lacks.
+    Missing { name: str }
+    /// The file has a tensor that the model lacks.
+    Unexpected { name: str }
+    /// The tensor `name` has another shape or type than the model's.
+    Different { name: str, model: Vec<u64>, file: Vec<u64>, dtype: str }
+    /// The file is well formed but uses something this library doesn't have.
+    Unsupported { what: str }
+    /// Nothing in the file says which way round the square matrix `name` is. `how` tells the reader
+    /// of the message how to load the file: by stating the layout to `load_with_layout`.
+    Unmarked { name: str, how: str }
+}
+
+/// Which way round a file holds the weights of `Linear` layers.
+@derive(Copy, Eq, Show)
+pub enum LinearLayout {
+    /// `[outputs, inputs]`, as PyTorch's `nn.Linear` and this library have them.
+    OutputsInputs
+    /// `[inputs, outputs]`, as this library had them before it marked its files.
+    InputsOutputs
+}
+
+priv const STATE_THE_LAYOUT: str = "the file doesn't say whether its linear weights are [outputs, inputs]. Load it with torch.io.load_with_layout(mut params, path, .OutputsInputs) if PyTorch wrote it, or with .InputsOutputs if an older version of this library did"
+
+/// One tensor in a header.
+priv struct Entry { name: str, dtype: str, shape: Vec<u64>, from: u64, to: u64 }
+
+/// What a file's metadata says about the layout of its weights.
+@derive(Copy, Eq)
+priv enum Mark { Absent, PyTorch, Ours }
+
+priv struct Contents { entries: Vec<Entry>, mark: Mark }
+
+/// The `.safetensors` name of a type, for the three that files hold.
+priv fn file_dtype(d: torch.Dtype) -> str {
+    match d {
+        .F16 => "F16"
+        .BF16 => "BF16"
+        _ => "F32"
+    }
+}
+
+/// `t` as it goes into a file: `F32`, or half precision as `as_half` says (`.None` keeps its own
+/// type). Quantized tensors are written as the `f32` values they stand for, since the format has
+/// no block types, and transposed ones in their usual order.
+priv fn for_file(t: torch.Tensor, as_half: Option<torch.Dtype>) -> torch.Tensor {
+    let target = as_half ?? (if t.dtype.is_half() { t.dtype } else { .F32 })
+    if target == .F32 { return t.to_f32() }
+    if t.dtype == target && !t.transposed { return t.clone() }
+    // Half precision of any shape can always be encoded, so this can't fail.
+    t.to_dtype(target, false) ?? t.to_f32()
+}
+
+/// The parameters as the bytes of a `.safetensors` file, each in the type it is stored as.
+pub fn to_bytes(p: torch.Params) -> Vec<u8> { encode_file(p, .None) }
+
+/// The parameters as a `.safetensors` file of `F16` or `BF16` values, which takes half the space
+/// of `F32`. Each tensor is converted while it is written.
+pub fn to_bytes_as(p: torch.Params, dtype: torch.Dtype) -> Vec<u8> requires dtype.is_half() { encode_file(p, .Some(dtype)) }
+
+priv fn encode_file(p: torch.Params, as_half: Option<torch.Dtype>) -> Vec<u8> {
+    let header = std.bytes.Bytes.new()
+    header.push_str("{\"__metadata__\":{\"format\":\"pt\",\"bloodytorch\":\"$VERSION\"}")
+    let at: u64 = 0
+    for k in 0..p.len() {
+        header.push_byte(',')
+        std.json.push_str(mut header, p.name(k))
+        let v = p.value(k)
+        let dtype = if as_half is .Some(h) { h } else if v.dtype.is_half() { v.dtype } else { torch.Dtype.F32 }
+        header.push_str(":{\"dtype\":\"${file_dtype(dtype)}\",\"shape\":[")
+        for i in 0..v.shape.len() {
+            if i > 0 { header.push_byte(',') }
+            header.push_u64(v.shape[i])
+        }
+        let to = at + dtype.block_bytes() * torch.numel(v.shape)
+        header.push_str("],\"data_offsets\":[$at,$to]}")
+        at = to
+    }
+    header.push_byte('}')
+    // Spaces keep the values 8-byte aligned, as the format recommends.
+    while header.len() % 8 != 0 { header.push_byte(' ') }
+    let out = std.bytes.Bytes.with_capacity(8 + header.len() + at)
+    out.push_u64_le(header.len())
+    out.push_bytes(header.view_of())
+    for k in 0..p.len() {
+        let t = for_file(p.value(k), as_half)
+        if t.dtype == .F32 { for x in t.data { out.push_u32_le(x.to_bits()) } } else { out.push_bytes(t.packed.view_of()) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The two or more numbers of a JSON array.
+priv fn read_numbers(c: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
+    let out: Vec<u64> = []
+    let items = c
+    while items.next_elem()? is .Some(x) { out.push(x.as_u64()?) }
+    out
+}
+
+priv fn read_mark(metadata: std.json.Cursor) -> Mark fails { std.json.Bad, CheckpointError } {
+    let version = metadata.str_or("bloodytorch", "")?
+    if version == VERSION { return .Ours }
+    if version != "" { fail CheckpointError.Unsupported { what: "a file of version $version; this library reads version $VERSION" } }
+    if metadata.str_or("format", "")? == "pt" { .PyTorch } else { .Absent }
+}
+
+priv fn read_header(header: [u8]) -> Contents fails { std.json.Bad, CheckpointError } {
+    let entries: Vec<Entry> = []
+    let mark: Mark = .Absent
+    let fields = std.json.Cursor.new(header)
+    while fields.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        if name == "__metadata__" {
+            mark = read_mark(f.value)?
+            continue
+        }
+        let range = read_numbers(f.value.field("data_offsets")?)?
+        if range.len() != 2 { fail CheckpointError.Malformed { why: "data_offsets needs two numbers" } }
+        let shape = read_numbers(f.value.field("shape")?)?
+        entries.push(Entry { name, dtype: f.value.field("dtype")?.as_str()?, shape, from: range[0], to: range[1] })
+    }
+    Contents { entries, mark }
+}
+
+/// The header length that a file of `size` bytes starting with `start` declares.
+priv fn header_length(start: [u8], size: u64) -> u64 fails { CheckpointError } {
+    if start.len() < 8 { fail CheckpointError.Malformed { why: "shorter than its length field" } }
+    // What every zip archive, and so every file of torch.save, starts with.
+    if start[0] == 'P' && start[1] == 'K' && start[2] == 3 && start[3] == 4 { fail CheckpointError.Unsupported { what: "torch.save files; write .safetensors instead" } }
+    let len = std.bytes.load_u64_le(start, 0)
+    if len > size - 8 { fail CheckpointError.Malformed { why: "header runs past the end" } }
+    len
+}
+
+/// What `header` lists, by position. The ranges must cover `data_len` bytes with no gaps or
+/// overlaps.
+priv fn parse_header(header: [u8], data_len: u64) -> Contents fails { CheckpointError } {
+    let found = read_header(header) catch { std.json.Bad { at, expected, .. } => fail CheckpointError.Malformed { why: "header at byte $at: expected $expected" }, _ => ? }
+    found.entries.sort_by { (a: Entry, b: Entry) -> Ordering => a.from.cmp(b.from) }
+    let end: u64 = 0
+    for e in found.entries {
+        if e.from != end || e.to < e.from { fail CheckpointError.Malformed { why: "gap or overlap at tensor ${e.name}" } }
+        end = e.to
+    }
+    if end != data_len { fail CheckpointError.Malformed { why: "tensors cover $end of $data_len data bytes" } }
+    found
+}
+
+/// Replaces every parameter with the tensor of the same name in `bytes`. The names and shapes
+/// must match exactly. `F32`, `F16` and `BF16` values are converted to the type each parameter
+/// is stored as. Fails with `Unmarked` if a square matrix could be the wrong way round; then use
+/// `load_bytes_with_layout`. On any failure `p` is unchanged.
+pub fn load_bytes(mut p: torch.Params, bytes: [u8]) fails { CheckpointError } { fill_from(mut p, bytes, .None, false)? }
+
+/// `load_bytes` for a file that doesn't say which way round its linear weights are: the caller does.
+/// A wrong answer goes unnoticed if every linear weight is square. Fails with `Unsupported` if
+/// the file does say, and says otherwise.
+pub fn load_bytes_with_layout(mut p: torch.Params, bytes: [u8], layout: LinearLayout) fails { CheckpointError } { fill_from(mut p, bytes, .Some(layout), false)? }
+
+/// `load_bytes` for a file from an older version of this library. In one without a mark, it turns the
+/// linear weights around. In any, it gives an `RNN` or `LSTM` its current names and order of gates,
+/// and zeros for the second bias, which computes the same. Fails with `Unsupported` if the file is
+/// neither, or by PyTorch. An unmarked file by another library can't be told apart, so only use this
+/// on files that you know are old.
+pub fn load_old_bytes(mut p: torch.Params, bytes: [u8]) fails { CheckpointError } { fill_from(mut p, bytes, .None, true)? }
+
+/// The name that the file has for parameter `k`, or `None` if it has no such tensor. Only old files
+/// differ from the model.
+priv fn name_in_file(p: torch.Params, k: u64, old: bool) -> Option<str> {
+    if !old { return .Some(p.name(k).to_owned()) }
+    match p.former(k) {
+        .Same => .Some(p.name(k).to_owned())
+        .Renamed { name, .. } => .Some(name.clone())
+        .Absent => .None
+    }
+}
+
+/// `t` with its first dimension's equal parts in another order: part `i` was part `parts[i]`.
+priv fn rearranged(t: torch.Tensor, parts: [u64]) -> torch.Tensor {
+    let size = t.data.len() / parts.len()
+    let data: Vec<f32> = []
+    for from in parts { data.append_copy(t.data[from * size..(from + 1) * size].to_vec()) }
+    torch.Tensor { shape: t.shape.clone(), data }
+}
+
+/// The first tensor of the file that is one of the model's recurrent weights under an older name.
+priv fn old_recurrent_name(p: torch.Params, entries: [Entry]) -> Option<str> {
+    for k in 0..p.len() {
+        if p.former(k) is .Renamed { name, .. } {
+            for e in entries { if e.name == name && p.find(name).is_none() { return .Some(name.clone()) } }
+        }
+    }
+    .None
+}
+
+priv fn fill_from(mut p: torch.Params, bytes: [u8], stated: Option<LinearLayout>, old: bool) fails { CheckpointError } {
+    let header_len = header_length(bytes, bytes.len())?
+    let data = bytes[8 + header_len..bytes.len()]
+    let Contents { entries, mark } = parse_header(bytes[8..8 + header_len], data.len())?
+    let recurrent = old_recurrent_name(p, entries)
+    if recurrent is .Some(name) {
+        if !old { fail CheckpointError.Unsupported { what: "$name, from an RNN or LSTM of an older version, whose names and order have changed; load it with torch.io.load_old" } }
+    }
+    if old && (mark == .PyTorch || (mark == .Ours && recurrent.is_none())) { fail CheckpointError.Unsupported { what: "converting a file that isn't old; use load" } }
+    let turn_linear = stated == .Some(.InputsOutputs) || (old && mark == .Absent)
+    if turn_linear && mark != .Absent { fail CheckpointError.Unsupported { what: "[inputs, outputs] for a file that is marked as [outputs, inputs]; use load" } }
+
+    let expected: Set<str> = Set.new()
+    for k in 0..p.len() { if name_in_file(p, k, old) is .Some(name) { let _ = expected.insert(name) } }
+    let found: Map<str, u64> = Map.new()
+    for i in 0..entries.len() {
+        if found.contains(entries[i].name) { fail CheckpointError.Malformed { why: "two tensors named ${entries[i].name}" } }
+        if !expected.contains(entries[i].name) { fail CheckpointError.Unexpected { name: entries[i].name.clone() } }
+        found.insert(entries[i].name.clone(), i)
+    }
+    let loaded: Vec<torch.Tensor> = []
+    for k in 0..p.len() {
+        let .Some(name) = name_in_file(p, k, old) else {
+            if p.value(k).dtype != .F32 { fail CheckpointError.Unsupported { what: "storing ${p.name(k)} as ${p.value(k).dtype.name()}" } }
+            loaded.push(torch.Tensor.zeros(p.value(k).shape))
+            continue
+        }
+        let .Some(i) = found.lookup(name) else { fail CheckpointError.Missing { name } }
+        let shape = p.value(k).shape.clone()
+        let turn = turn_linear && p.is_linear(k)
+        if turn { shape = [shape[1], shape[0]] }
+        let .Some(dtype) = torch.Dtype.parse(entries[i].dtype) else { fail CheckpointError.Different { name: p.name(k).to_owned(), model: shape, file: entries[i].shape.clone(), dtype: entries[i].dtype.clone() } }
+        if dtype.is_quantized() || entries[i].shape != shape {
+            fail CheckpointError.Different { name: p.name(k).to_owned(), model: shape, file: entries[i].shape.clone(), dtype: entries[i].dtype.clone() }
+        }
+        if stated.is_none() && !old && mark == .Absent && shape.len() == 2 && shape[0] == shape[1] && shape[0] > 1 { fail CheckpointError.Unmarked { name: p.name(k).to_owned(), how: STATE_THE_LAYOUT.clone() } }
+        let n = torch.numel(shape)
+        if entries[i].to - entries[i].from != dtype.block_bytes() * n { fail CheckpointError.Malformed { why: "wrong byte count for ${p.name(k)}" } }
+        let raw = data[entries[i].from..entries[i].to]
+        let file_tensor = if dtype == .F32 {
+            torch.Tensor { shape: shape.clone(), data: [std.f32.from_bits(std.bytes.load_u32_le(raw, 4 * j)) for j in 0..n] }
+        } else {
+            torch.Tensor.from_packed(shape, dtype, raw.to_vec(), false) catch { _ => fail CheckpointError.Malformed { why: "wrong byte count for ${p.name(k)}" } }
+        }
+        if turn { file_tensor = file_tensor.to_f32().transpose(0, 1) }
+        if old {
+            if p.former(k) is .Renamed { parts, .. } {
+                if file_tensor.shape[0] % parts.len() != 0 { fail CheckpointError.Malformed { why: "$name doesn't split into ${parts.len()} parts" } }
+                file_tensor = rearranged(file_tensor.to_f32(), parts)
+            }
+        }
+        // Each parameter keeps the type it is stored as, whatever the file holds.
+        let want = p.value(k)
+        let fitted = if want.dtype == .F32 { file_tensor.to_f32() } else { file_tensor.to_dtype(want.dtype, want.transposed) catch { _ => fail CheckpointError.Unsupported { what: "storing ${p.name(k)} as ${want.dtype.name()}" } } }
+        loaded.push(move fitted)
+    }
+    let k: u64 = 0
+    for v in move loaded {
+        // The shapes were compared above, so this can't stop halfway.
+        p.set(k, move v) catch { _ => fail CheckpointError.Malformed { why: "wrong shape for ${p.name(k)}" } }
+        k += 1
+    }
+}
+
+/// Writes the parameters to `path`, replacing it only once the new file is complete. Half
+/// precision tensors are saved as they are, and the rest as `F32`.
+pub fn save(p: torch.Params, path: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, to_bytes(p))? }
+
+/// `save` with every tensor converted to `F16` or `BF16`. `load` reads the file into a model of
+/// any type, so a model trained in `f32` can be shared at half the size.
+pub fn save_as(p: torch.Params, path: str, dtype: torch.Dtype) needs { std.sys.Fs } fails { std.sys.IoError } requires dtype.is_half() { std.sys.Fs.write_atomic(path, to_bytes_as(p, dtype))? }
+
+/// `load_bytes` from the `.safetensors` file at `path`.
+pub fn load(mut p: torch.Params, path: str) needs { std.sys.Fs } fails { std.sys.IoError, CheckpointError } {
+    let bytes = std.sys.Fs.read(path)?
+    load_bytes(mut p, bytes)?
+}
+
+/// `load_bytes_with_layout` from the file at `path`.
+pub fn load_with_layout(mut p: torch.Params, path: str, layout: LinearLayout) needs { std.sys.Fs } fails { std.sys.IoError, CheckpointError } {
+    let bytes = std.sys.Fs.read(path)?
+    load_bytes_with_layout(mut p, bytes, layout)?
+}
+
+/// `load_old_bytes` from the file at `path`. Then `save` writes it as a current file.
+pub fn load_old(mut p: torch.Params, path: str) needs { std.sys.Fs } fails { std.sys.IoError, CheckpointError } {
+    let bytes = std.sys.Fs.read(path)?
+    load_old_bytes(mut p, bytes)?
+}

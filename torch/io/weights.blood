@@ -1,0 +1,269 @@
+/// Reads tensors out of weight files made by other libraries: `.safetensors`, and the `.pt` or
+/// `.bin` archives of `torch.save`. Tensors are read one at a time, so a large file never has to
+/// fit in memory twice.
+namespace torch.io
+
+/// A tensor in a weight file.
+pub struct StoredTensor {
+    pub name: str
+    /// As in `.safetensors`: `F32`, `BF16`, `I64` and so on.
+    pub dtype: str
+    pub shape: Vec<u64>
+    priv path: str
+    priv at: u64
+    priv bytes: u64
+    /// The archive's checksum, if it has one and the tensor is all that it covers.
+    priv crc: Option<u32> = .None
+}
+
+/// The tensors of one or more weight files.
+pub struct WeightFiles { priv tensors: Vec<StoredTensor>, priv index: Map<str, u64> }
+
+pub fn WeightFiles.tensors(w: WeightFiles) -> [StoredTensor] { w.tensors.view_of() }
+
+/// Lists the tensors of the files at `paths`. Files ending in `.safetensors` are read as such, and
+/// all others as PyTorch archives, which must hold a dict of tensors and nothing else.
+pub fn WeightFiles.open(paths: [str]) -> WeightFiles needs { std.sys.Fs } fails { std.sys.IoError, CheckpointError } {
+    let w = WeightFiles { tensors: [], index: Map.new() }
+    for path in paths {
+        let found = if path.ends_with(".safetensors") { list_safetensors(path)? } else { list_archive(path)? }
+        for t in move found {
+            if w.index.contains(t.name) { fail CheckpointError.Malformed { why: "two tensors named ${t.name}" } }
+            w.index.insert(t.name.clone(), w.tensors.len())
+            w.tensors.push(t)
+        }
+    }
+    w
+}
+
+pub fn WeightFiles.contains(w: WeightFiles, name: str) -> bool { w.index.contains(name) }
+
+/// Reads a tensor, converting `F16`, `BF16` and `F64` to `f32`.
+pub fn WeightFiles.read(w: WeightFiles, name: str) -> torch.Tensor needs { std.sys.Fs } fails { std.sys.IoError, CheckpointError } {
+    let .Some(i) = w.index.lookup(name) else { fail CheckpointError.Missing { name: name.clone() } }
+    let shape = w.tensors[i].shape.clone()
+    let size = dtype_size(w.tensors[i].dtype)
+    let .Some(n) = checked_numel(shape) else { fail CheckpointError.Malformed { why: "impossible shape of $name" } }
+    if size == 0 { fail CheckpointError.Unsupported { what: "${w.tensors[i].dtype} values, in $name" } }
+    if w.tensors[i].bytes != n * size { fail CheckpointError.Malformed { why: "wrong byte count for $name" } }
+    let bytes = read_tensor(w.tensors[i])?
+    torch.Tensor { shape, data: to_floats(bytes, w.tensors[i].dtype) }
+}
+
+/// Reads a tensor, keeping `F16` and `BF16` values as they are instead of converting them.
+pub fn WeightFiles.read_stored(w: WeightFiles, name: str) -> torch.Tensor needs { std.sys.Fs } fails { std.sys.IoError, CheckpointError } {
+    let .Some(i) = w.index.lookup(name) else { fail CheckpointError.Missing { name: name.clone() } }
+    let dtype = w.tensors[i].dtype.clone()
+    if dtype != "F16" && dtype != "BF16" { return w.read(name)? }
+    let shape = w.tensors[i].shape.clone()
+    let .Some(n) = checked_numel(shape) else { fail CheckpointError.Malformed { why: "impossible shape of $name" } }
+    if w.tensors[i].bytes != 2 * n { fail CheckpointError.Malformed { why: "wrong byte count for $name" } }
+    let bytes = read_tensor(w.tensors[i])?
+    let kind: torch.Dtype = if dtype == "F16" { .F16 } else { .BF16 }
+    torch.Tensor.from_packed(shape, kind, move bytes, false) catch { _ => fail CheckpointError.Malformed { why: "wrong byte count for $name" } }
+}
+
+/// The bytes of `t`, compared with their checksum if there is one.
+priv fn read_tensor(t: StoredTensor) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, CheckpointError } {
+    let bytes = read_range(t.path, t.at, t.bytes)?
+    if t.crc is .Some(crc) && std.hash.crc32(bytes) != crc { fail CheckpointError.Malformed { why: "${t.name} is damaged: its checksum is wrong" } }
+    bytes
+}
+
+/// Bytes per number, or 0 for types that `to_floats` can't read.
+priv fn dtype_size(dtype: str) -> u64 {
+    if dtype == "F32" { return 4 }
+    if dtype == "F16" || dtype == "BF16" { return 2 }
+    if dtype == "F64" { return 8 }
+    0
+}
+
+/// Bytes per number of any type that a `.pt` file may hold.
+priv fn storage_width(dtype: str) -> u64 {
+    if dtype == "I64" { return 8 }
+    if dtype == "I32" { return 4 }
+    if dtype == "I16" { return 2 }
+    if dtype == "I8" || dtype == "U8" || dtype == "BOOL" { return 1 }
+    dtype_size(dtype)
+}
+
+/// Little-endian numbers of a type that `dtype_size` knows.
+priv fn to_floats(bytes: [u8], dtype: str) -> Vec<f32> {
+    let size = dtype_size(dtype)
+    if size == 0 { return [] }
+    let n = bytes.len() / size
+    if size == 4 { return [std.f32.from_bits(std.bytes.load_u32_le(bytes, 4 * i)) for i in 0..n] }
+    if size == 8 { return [std.f64.from_bits(std.bytes.load_u64_le(bytes, 8 * i)).to_f32() for i in 0..n] }
+    if dtype == "BF16" { return [std.f32.from_bits(half_at(bytes, 2 * i).to_u32() << 16) for i in 0..n] }
+    [std.f16.from_bits(half_at(bytes, 2 * i)).to_f32() for i in 0..n]
+}
+
+priv fn half_at(bytes: [u8], at: u64) -> u16 { bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8) }
+
+/// Exactly `len` bytes of the file at `path`, from `at`.
+priv fn read_range(path: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, CheckpointError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    if at > std.sys.Fs.size(fd)? || len > std.sys.Fs.size(fd)? - at { fail CheckpointError.Malformed { why: "$path ends early" } }
+    let out = std.bytes.Bytes.with_capacity(len)
+    while out.len() < len {
+        if std.sys.Fs.read_at(fd, at + out.len(), len - out.len(), mut out)? == 0 { fail CheckpointError.Malformed { why: "$path ends early" } }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Exactly `len` bytes of the file at `path`, from byte `at`, for readers of other formats such
+/// as `torch.hub`'s GGUF reader. Fails with `CheckpointError.Malformed` if the file is shorter.
+pub fn read_file_range(path: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, CheckpointError } { read_range(path, at, len)? }
+
+/// The size of the file at `path` in bytes.
+pub fn size_of_file(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { file_size(path)? }
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    std.sys.Fs.size(fd)?
+}
+
+priv fn list_safetensors(path: str) -> Vec<StoredTensor> needs { std.sys.Fs } fails { std.sys.IoError, CheckpointError } {
+    let size = file_size(path)?
+    let start = read_range(path, 0, std.num.min(size, 8))?
+    let header_len = header_length(start, size)?
+    let header = read_range(path, 8, header_len)?
+    let data = 8 + header_len
+    [StoredTensor { name: e.name.clone(), dtype: e.dtype.clone(), shape: e.shape.clone(), path: path.clone(), at: data + e.from, bytes: e.to - e.from } for e in parse_header(header, size - data)?.entries]
+}
+
+/// An uncompressed file inside a zip archive.
+priv struct ZipEntry { name: str, header: u64, size: u64, crc: u32 }
+
+priv fn uint_at(bytes: [u8], at: u64, n: u64) -> u64 fails { CheckpointError } {
+    if at > bytes.len() || n > bytes.len() - at { fail CheckpointError.Malformed { why: "zip directory ends early" } }
+    let v: u64 = 0
+    for i in 0..n { v |= bytes[at + i].to_u64() << (8 * i) }
+    v
+}
+
+/// The archive's table of contents. `torch.save` never compresses, so compressed files are
+/// refused.
+priv fn list_zip(path: str) -> Vec<ZipEntry> needs { std.sys.Fs } fails { std.sys.IoError, CheckpointError } {
+    let size = file_size(path)?
+    if size < 22 || uint_at(read_range(path, 0, 4)?, 0, 4)? != 0x0403_4b50 { fail CheckpointError.Unsupported { what: "$path, which isn't a file from torch.save of PyTorch 1.6 or later" } }
+    // The end record is last, except for a comment of up to 65535 bytes.
+    let tail_at = size - std.num.min(size, 65535 + 22 + 20)
+    let tail = read_range(path, tail_at, size - tail_at)?
+    let end = tail.len() - 22
+    while uint_at(tail, end, 4)? != 0x0605_4b50 {
+        if end == 0 { fail CheckpointError.Malformed { why: "zip archive without an end" } }
+        end -= 1
+    }
+    let count = uint_at(tail, end + 10, 2)?
+    let length = uint_at(tail, end + 12, 4)?
+    let from = uint_at(tail, end + 16, 4)?
+    if end >= 20 && uint_at(tail, end - 20, 4)? == 0x0706_4b50 {
+        // The 64-bit end record, for large archives.
+        let big = read_range(path, uint_at(tail, end - 12, 8)?, 56)?
+        if uint_at(big, 0, 4)? != 0x0606_4b50 { fail CheckpointError.Malformed { why: "zip end record" } }
+        count = uint_at(big, 32, 8)?
+        length = uint_at(big, 40, 8)?
+        from = uint_at(big, 48, 8)?
+    }
+    let directory = read_range(path, from, length)?
+    let out: Vec<ZipEntry> = []
+    let at: u64 = 0
+    for _i in 0..count {
+        if uint_at(directory, at, 4)? != 0x0201_4b50 { fail CheckpointError.Malformed { why: "zip directory entry" } }
+        let name_len = uint_at(directory, at + 28, 2)?
+        let extra_len = uint_at(directory, at + 30, 2)?
+        let comment_len = uint_at(directory, at + 32, 2)?
+        if uint_at(directory, at + 8, 2)? % 2 == 1 { fail CheckpointError.Unsupported { what: "an encrypted archive" } }
+        if uint_at(directory, at + 10, 2)? != 0 { fail CheckpointError.Unsupported { what: "a compressed archive" } }
+        let crc = uint_at(directory, at + 16, 4)?.to_u32()
+        let packed = uint_at(directory, at + 20, 4)?
+        let plain = uint_at(directory, at + 24, 4)?
+        let header = uint_at(directory, at + 42, 4)?
+        let extra = at + 46 + name_len
+        // Values too large for 32 bits are in extra field 1, in this order.
+        let field = extra
+        while field + 4 <= extra + extra_len {
+            let field_len = uint_at(directory, field + 2, 2)?
+            if uint_at(directory, field, 2)? == 1 {
+                let next = field + 4
+                if plain == 0xffff_ffff {
+                    plain = uint_at(directory, next, 8)?
+                    next += 8
+                }
+                if packed == 0xffff_ffff {
+                    packed = uint_at(directory, next, 8)?
+                    next += 8
+                }
+                if header == 0xffff_ffff { header = uint_at(directory, next, 8)? }
+            }
+            field += 4 + field_len
+        }
+        if extra > directory.len() { fail CheckpointError.Malformed { why: "zip directory ends early" } }
+        let name = std.text.from_utf8(directory[at + 46..extra].to_vec()) catch { _ => fail CheckpointError.Malformed { why: "zip file name" } }
+        if packed != plain { fail CheckpointError.Malformed { why: "two sizes for $name in the zip directory" } }
+        out.push(ZipEntry { name, header, size: plain, crc })
+        at = extra + extra_len + comment_len
+    }
+    if at != directory.len() { fail CheckpointError.Malformed { why: "zip directory with extra data" } }
+    out
+}
+
+/// Where the contents of `e` begin.
+priv fn entry_start(path: str, e: ZipEntry) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, CheckpointError } {
+    let local = read_range(path, e.header, 30)?
+    if uint_at(local, 0, 4)? != 0x0403_4b50 { fail CheckpointError.Malformed { why: "no file where the zip directory says ${e.name} is" } }
+    e.header + 30 + uint_at(local, 26, 2)? + uint_at(local, 28, 2)?
+}
+
+/// The contents of `e`, compared with their checksum. PyTorch writes 0 if told to leave it out.
+priv fn read_entry(path: str, e: ZipEntry) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, CheckpointError } {
+    let bytes = read_range(path, entry_start(path, e)?, e.size)?
+    if e.crc != 0 && std.hash.crc32(bytes) != e.crc { fail CheckpointError.Malformed { why: "${e.name} is damaged: its checksum is wrong" } }
+    bytes
+}
+
+/// Whether `torch.save` puts a file called `name` in its folder of the archive. A TorchScript
+/// archive also has code and constants.
+priv fn is_saved_name(name: str) -> bool {
+    for known in ["data.pkl", "byteorder", "version", ".format_version", ".storage_alignment", ".data/serialization_id"] { if name == known { return true } }
+    name.starts_with("data/")
+}
+
+/// The tensors in the archive that `torch.save` wrote at `path`. Fails if it holds anything else.
+priv fn list_archive(path: str) -> Vec<StoredTensor> needs { std.sys.Fs } fails { std.sys.IoError, CheckpointError } {
+    let entries = list_zip(path)?
+    let places: Map<str, u64> = Map.new()
+    let main: Option<u64> = .None
+    for i in 0..entries.len() {
+        if places.contains(entries[i].name) { fail CheckpointError.Malformed { why: "two files named ${entries[i].name} in the archive" } }
+        if main.is_none() && entries[i].name.ends_with("/data.pkl") { main = .Some(i) }
+        places.insert(entries[i].name.clone(), i)
+    }
+    let .Some(m) = main else { fail CheckpointError.Malformed { why: "archive without data.pkl" } }
+    let folder = entries[m].name[0..entries[m].name.len() - "data.pkl".len()].clone()
+    for e in entries {
+        if !e.name.starts_with(folder) || !is_saved_name(e.name[folder.len()..e.name.len()]) { fail CheckpointError.Unsupported { what: "an archive with ${e.name} in it, which isn't a tensor" } }
+    }
+    if places.lookup("${folder}byteorder") is .Some(i) {
+        if read_entry(path, entries[i])? != std.bytes.of_str("little") { fail CheckpointError.Unsupported { what: "a file from a big-endian machine" } }
+    }
+    let pickle = read_entry(path, entries[m])?
+    let arrays: Vec<(str, PickledArray)> = []
+    collect_arrays(unpickle(move pickle)?, "", mut arrays)?
+    let out: Vec<StoredTensor> = []
+    for (name, a) in move arrays {
+        let .Some(i) = places.lookup("${folder}data/${a.key}") else { fail CheckpointError.Malformed { why: "no storage for $name" } }
+        let width = storage_width(a.dtype)
+        let size = entries[i].size
+        if size % width != 0 || size / width != a.count { fail CheckpointError.Malformed { why: "the storage of $name is $size bytes, not ${a.count} numbers" } }
+        // `unpickle` checked that the tensor fits in `count` numbers.
+        let bytes = torch.numel(a.shape) * width
+        let crc: Option<u32> = if bytes == size && entries[i].crc != 0 { .Some(entries[i].crc) } else { .None }
+        let at = entry_start(path, entries[i])? + a.offset * width
+        out.push(StoredTensor { name, dtype: a.dtype, shape: a.shape, path: path.clone(), at, bytes, crc })
+    }
+    out
+}

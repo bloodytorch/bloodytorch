@@ -1,0 +1,84 @@
+/// Gradient clipping.
+namespace torch.optim
+
+/// How `clip_grad_norm_` measures.
+pub struct ClipOptions {
+    /// 2 is the usual length, 1 adds up sizes, infinity takes the largest element.
+    pub norm_type: f32 = 2.0f32
+    /// Whether to fail instead of spreading a NaN or infinite norm to every gradient.
+    pub error_if_nonfinite: bool = false
+}
+
+/// The joint norm of the gradients was NaN or infinite, and `error_if_nonfinite` was set.
+@derive(Copy, Eq, Show)
+pub struct NonFiniteNorm { pub norm: f32 }
+
+/// The norm of `xs` of order `norm_type`, 0 if there are none. NaN if any element is, unless
+/// `norm_type` is 0, which counts the elements that aren't 0.
+pub fn vector_norm(xs: [f32], norm_type: f32) -> f32 {
+    if xs.is_empty() { return 0.0f32 }
+    if norm_type == 2.0f32 { return torch.dot(xs, xs).sqrt() }
+    if norm_type.is_infinite() {
+        let best = xs[0].abs()
+        for x in xs {
+            let size = x.abs()
+            let better = if norm_type > 0.0f32 { size > best } else { size < best }
+            if better || size.is_nan() { best = size }
+        }
+        return best
+    }
+    let total = 0.0f64
+    if norm_type == 0.0f32 {
+        for x in xs { if x != 0.0f32 { total += 1.0 } }
+        return total.to_f32()
+    }
+    let p = norm_type.to_f64()
+    for x in xs { total += std.f64.pow(x.abs().to_f64(), p) }
+    std.f64.pow(total, 1.0 / p).to_f32()
+}
+
+/// What to multiply gradients of joint norm `norm` by for a norm of at most `max_norm`. A NaN
+/// norm gives NaN.
+pub fn clip_factor(norm: f32, max_norm: f32) -> f32 {
+    let by = max_norm / (norm + 0.000001f32)
+    if by > 1.0f32 { 1.0f32 } else { by }
+}
+
+/// Scales `grads` in place so that their joint norm is at most `max_norm`, and returns the norm
+/// from before. Parameters without a gradient, which are empty, don't count. If the norm is NaN,
+/// so is every gradient afterwards. Fails, changing nothing, only if `error_if_nonfinite` is set.
+pub fn clip_grad_norm_(mut grads: [Vec<f32>], max_norm: f32, o: ClipOptions) -> f32 fails { NonFiniteNorm } {
+    let norms: Vec<f32> = []
+    for g in grads {
+        if !g.is_empty() { norms.push(vector_norm(g, o.norm_type)) }
+    }
+    let norm = vector_norm(norms, o.norm_type)
+    if o.error_if_nonfinite && (norm.is_nan() || norm.is_infinite()) { fail NonFiniteNorm { norm } }
+    scale_all(mut grads, clip_factor(norm, max_norm))
+    norm
+}
+
+/// `clip_grad_norm_` to a limit that may be absent, as a training step does it.
+pub fn clip_if_asked(mut grads: [Vec<f32>], max_norm: Option<f32>) {
+    let .Some(limit) = max_norm else { return }
+    let norms = [vector_norm(g, 2.0f32) for g in grads]
+    scale_all(mut grads, clip_factor(vector_norm(norms, 2.0f32), limit))
+}
+
+priv fn scale_all(mut grads: [Vec<f32>], by: f32) {
+    // 1 changes nothing, and saves a pass over every gradient.
+    if by == 1.0f32 { return }
+    let v = std.simd.f32x8.splat(by)
+    for k in 0..grads.len() {
+        let n = grads[k].len()
+        let i: u64 = 0
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(grads[k], i) * v, mut grads[k], i)
+            i += 8
+        }
+        while i < n {
+            grads[k][i] *= by
+            i += 1
+        }
+    }
+}

@@ -1,0 +1,167 @@
+/// Next-token prediction, training and text generation around any `torch.nn.SequenceModel`.
+namespace torch.models
+
+/// How a `LanguageModel` turns its last hidden values into logits.
+@derive(Copy, Eq, Show)
+pub enum HeadKind {
+    Separate { bias: bool }
+    /// The embedding table doubles as the output layer.
+    Tied
+}
+
+/// Predicts the next token at every position: an embedding, a sequence model and an output layer.
+pub struct LanguageModel<M> {
+    priv embed: torch.nn.Embedding
+    priv body: M
+    /// `None` when tied.
+    priv head: Option<torch.nn.Linear>
+}
+
+/// `body` must map `width` inputs to `width` outputs.
+pub fn LanguageModel.new<M>(mut p: torch.Params, vocab: u64, width: u64, move body: M, mut rng: std.rand.Rng) -> LanguageModel<M> requires width > 0 { LanguageModel.with_head<M>(mut p, vocab, width, move body, .Separate(true), mut rng) }
+
+pub fn LanguageModel.with_head<M>(mut p: torch.Params, vocab: u64, width: u64, move body: M, kind: HeadKind, mut rng: std.rand.Rng) -> LanguageModel<M> requires width > 0 {
+    let embed = torch.nn.Embedding.new(mut p, "embed", vocab, width, mut rng)
+    let head: Option<torch.nn.Linear> = match kind {
+        .Separate(bias) => .Some(normal_linear(mut p, "head", width, vocab, bias, mut rng))
+        .Tied => .None
+    }
+    LanguageModel<M> { embed, body: move body, head }
+}
+
+priv fn apply_head<M>(m: LanguageModel<M>, mut t: torch.Tape, rows: torch.Var) -> torch.Var fails { torch.ShapeError } {
+    match m.head {
+        .Some(h) => h.forward(mut t, rows)?
+        .None => t.matmul_transposed(rows, m.embed.weight)?
+    }
+}
+
+/// Logits as `[ids.len(), vocab]`, for `batch` equally long sequences laid end to end in `ids`.
+pub fn LanguageModel.logits<M: torch.nn.SequenceModel>(m: LanguageModel<M>, mut t: torch.Tape, ids: [u64], batch: u64) -> torch.Var fails { torch.ShapeError } {
+    let x = embed_batch(m.embed, mut t, "logits", ids, batch)?
+    let width = t.shape(x)[2]
+    let h = torch.nn.SequenceModel.forward(m.body, mut t, x)?
+    let rows = t.reshape(h, [ids.len().to_i64(), width.to_i64()])?
+    apply_head(m, mut t, rows)?
+}
+
+/// Logits as `[1, vocab]` for the token after `ids`, which continue the sequence in `cache`. Then
+/// call `cache.commit(t, ids.len())`.
+pub fn LanguageModel.next_logits<M: torch.nn.SequenceModel>(m: LanguageModel<M>, mut t: torch.Tape, ids: [u64], mut cache: torch.Cache) -> torch.Var fails { torch.ShapeError } {
+    cache.begin()
+    let x = embed_batch(m.embed, mut t, "next_logits", ids, 1)?
+    let width = t.shape(x)[2]
+    let h = torch.nn.SequenceModel.run(m.body, mut t, x, mut cache)?
+    let last = t.narrow(h, 1, -1, 1)?
+    let row = t.reshape(last, [1, width.to_i64()])?
+    apply_head(m, mut t, row)?
+}
+
+/// The mean loss of predicting `targets`, plus any penalties the layers added.
+pub fn LanguageModel.loss<M: torch.nn.SequenceModel>(m: LanguageModel<M>, mut t: torch.Tape, ids: [u64], targets: [u64], batch: u64) -> torch.Var fails { torch.ShapeError } {
+    let out = m.logits(mut t, ids, batch)?
+    let loss = t.cross_entropy(out, targets)?
+    t.with_penalties(loss)?
+}
+
+/// Trains on one batch and returns its loss from before the update. `max_norm` limits the joint norm
+/// of the gradients, as `torch.optim.clip_grad_norm_` does; `.None` leaves them alone.
+pub fn LanguageModel.train_step<M: torch.nn.SequenceModel>(m: LanguageModel<M>, mut p: torch.Params, mut opt: torch.optim.Adam, ids: [u64], targets: [u64], batch: u64, max_norm: Option<f32>) -> f32 fails { torch.ShapeError } {
+    let t = p.training_tape(opt.steps())
+    let loss = m.loss(mut t, ids, targets, batch)?
+    t.backward(loss)?
+    let value = t.value(loss).data[0]
+    let grads = torch.Tape.into_param_grads(move t)
+    torch.optim.clip_if_asked(mut grads, max_norm)
+    opt.step(mut p, grads)
+    value
+}
+
+/// The tokens to process next when `cache` holds the beginning of `ids`: only the new ones, or the
+/// last `context` from an empty cache once the text outgrows that.
+pub fn next_input(ids: [u64], mut cache: torch.Cache, context: u64) -> [u64] {
+    if ids.len() > context {
+        cache = torch.Cache.new()
+        return ids[ids.len() - context..ids.len()]
+    }
+    ids[cache.len()..ids.len()]
+}
+
+/// Appends `count` sampled tokens to `ids`, reading at most the last `context` tokens each time.
+/// A `temperature` of 0 always takes the most likely token.
+pub fn LanguageModel.generate<M: torch.nn.SequenceModel>(m: LanguageModel<M>, p: torch.Params, mut ids: Vec<u64>, count: u64, context: u64, temperature: f32, mut rng: std.rand.Rng) fails { torch.ShapeError } {
+    let cache = torch.Cache.new()
+    m.generate_with(p, mut ids, count, context, temperature, mut rng, mut cache)?
+}
+
+/// `generate`, continuing from `cache` and leaving it there. A `torch.Cache.with_dtype(.BF16)`
+/// keeps the attention keys and values in half the memory.
+pub fn LanguageModel.generate_with<M: torch.nn.SequenceModel>(m: LanguageModel<M>, p: torch.Params, mut ids: Vec<u64>, count: u64, context: u64, temperature: f32, mut rng: std.rand.Rng, mut cache: torch.Cache) fails { torch.ShapeError } {
+    for _i in 0..count {
+        let input = next_input(ids, mut cache, context).to_vec()
+        let t = p.tape()
+        let out = m.next_logits(mut t, input, mut cache)?
+        cache.commit(t, input.len())
+        ids.push(sample(t.value(out).data, temperature, mut rng))
+    }
+}
+
+/// For each parameter, how one call of the model reads it: bits of `torch.Tape.weight_uses`.
+/// Works on `torch.Params.blank()` too, since it only records shapes.
+pub fn LanguageModel.weight_uses<M: torch.nn.SequenceModel>(m: LanguageModel<M>, p: torch.Params) -> Vec<u8> fails { torch.ShapeError } {
+    let t = p.graph(.None)
+    let cache = torch.Cache.new()
+    let _ = m.next_logits(mut t, [0], mut cache)?
+    t.weight_uses()
+}
+
+/// The type to store each parameter as, for weights mostly in `dtype`. As llama.cpp does, a
+/// 4-bit type keeps the output layer, which decides every logit, at `Q8_0`: everything else in 4
+/// bits takes about a seventh of `f32`, and the output layer at 4 bits makes some models, such as
+/// GPT-2, much worse. `pure` stores it as `dtype` too.
+pub fn LanguageModel.storage_types<M: torch.nn.SequenceModel>(m: LanguageModel<M>, p: torch.Params, dtype: torch.Dtype, pure: bool) -> Vec<torch.Dtype> {
+    let out = Vec.filled<torch.Dtype>(p.len(), dtype)
+    if pure || dtype.block_bytes() * 32 >= 34 * dtype.block() { return out }
+    let head = match m.head {
+        .Some(h) => h.weight
+        .None => m.embed.weight
+    }
+    out[head.id] = .Q8_0
+    out
+}
+
+/// Stores the weights of the model's matrix products as `dtype`, one tensor at a time: `F16` or
+/// `BF16` halve the memory and still compute in `f32`; `Q8_0` and `Q4_0` take about a quarter
+/// and a seventh, for generation only (training them fails with `ShapeError.Stored`). Norms,
+/// biases, and for quantized types an embedding table that is only looked up, stay as they are;
+/// see `storage_types` for the output layer.
+pub fn LanguageModel.store_weights<M: torch.nn.SequenceModel>(m: LanguageModel<M>, mut p: torch.Params, dtype: torch.Dtype) fails { torch.ShapeError } { m.store_weights_as(mut p, m.storage_types(p, dtype, false))? }
+
+/// `store_weights` with a type for each parameter, as `storage_types` gives them.
+pub fn LanguageModel.store_weights_as<M: torch.nn.SequenceModel>(m: LanguageModel<M>, mut p: torch.Params, dtypes: [torch.Dtype]) fails { torch.ShapeError } {
+    let uses = m.weight_uses(p)?
+    p.store_each(uses, dtypes)?
+}
+
+/// The index of the largest logit, the first if several tie.
+pub fn most_likely(logits: [f32]) -> u64 requires logits.len() > 0 {
+    let best: u64 = 0
+    for i in 0..logits.len() {
+        if logits[i] > logits[best] { best = i }
+    }
+    best
+}
+
+/// Draws an index with probability `softmax(logits / temperature)`; 0 takes the most likely.
+pub fn sample(logits: [f32], temperature: f32, mut rng: std.rand.Rng) -> u64 requires logits.len() > 0 {
+    let best = most_likely(logits)
+    if temperature <= 0.0f32 { return best }
+    let probs = [x / temperature for x in logits]
+    torch.softmax_rows(mut probs, logits.len())
+    let left = rng.unit_f32()
+    for i in 0..probs.len() {
+        left -= probs[i]
+        if left < 0.0f32 { return i }
+    }
+    best
+}

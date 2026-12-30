@@ -1,0 +1,10 @@
+namespace torch.models
+
+test "the layers inside the models keep their starting values: normal weights, and zero biases" {
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let l = normal_linear(mut p, "l", 3, 2, true, mut rng)
+    let same = std.rand.seeded(1)
+    assert p.value(l.weight.id).to_owned() == torch.Tensor.randn([3, 2], 1.0f32 / 3.0f32.sqrt(), mut same).transpose(0, 1)
+    assert p.value(1).data == [0.0f32, 0.0f32]
+}

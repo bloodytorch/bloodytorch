@@ -1,0 +1,160 @@
+/// Which operations read which parameters, and storing a model's weights in another type.
+///
+/// Matrix products read stored weights as they are: `matmul` and `matmul_transposed` on their
+/// right side, and `embedding` on its table. Any other operation gets a decoded copy as a leaf,
+/// made when it is recorded. Gradients never flow into stored weights: `Tape.backward` refuses.
+namespace torch
+
+/// The right side of `Tape.matmul`, as a bit of `Tape.weight_uses`.
+pub const USED_BY_MATMUL: u8 = 1
+/// The right side of `Tape.matmul_transposed`.
+pub const USED_BY_MATMUL_T: u8 = 2
+/// The table of `Tape.embedding`.
+pub const USED_BY_LOOKUP: u8 = 4
+/// Any other input.
+pub const USED_OTHERWISE: u8 = 8
+
+/// The inputs of `op`, each with the `USED_BY_` bit that says how `op` reads it.
+pub fn Op.inputs(op: Op) -> Vec<(u64, u8)> {
+    let other = USED_OTHERWISE
+    match op {
+        .Leaf => []
+        .Held(_) => []
+        .Add { a, b } => [(a, other), (b, other)]
+        .Sub { a, b } => [(a, other), (b, other)]
+        .Mul { a, b } => [(a, other), (b, other)]
+        .Scale { a, .. } => [(a, other)]
+        .Matmul { a, b } => [(a, other), (b, USED_BY_MATMUL)]
+        .MatmulT { a, b } => [(a, other), (b, USED_BY_MATMUL_T)]
+        .Transpose { a, .. } => [(a, other)]
+        .Reshape(a) => [(a, other)]
+        .Slice { a, .. } => [(a, other)]
+        .Concat { parts, .. } => [(p, other) for p in parts]
+        .Sum(a) => [(a, other)]
+        .Activate { a, .. } => [(a, other)]
+        .Softmax(a) => [(a, other)]
+        .CausalMask(a) => [(a, other)]
+        .Mask { a, .. } => [(a, other)]
+        .TopK { a, .. } => [(a, other)]
+        .LayerNorm { a, gain, bias, .. } => [(a, other), (gain, other), (bias, other)]
+        .RmsNorm { a, gain, .. } => [(a, other), (gain, other)]
+        .Rotary { a, .. } => [(a, other)]
+        .RepeatHeads { a, .. } => [(a, other)]
+        .Dropout { a, .. } => [(a, other)]
+        .Embedding { table, .. } => [(table, USED_BY_LOOKUP)]
+        .Scatter { a, .. } => [(a, other)]
+        .CrossEntropy { logits, .. } => [(logits, other)]
+    }
+}
+
+priv fn moved(x: u64, from: u64, to: u64) -> u64 { if x == from { to } else { x } }
+
+/// `op` with every input `from` read from `to` instead.
+priv fn Op.rewired(op: Op, from: u64, to: u64) -> Op {
+    match op {
+        .Leaf => .Leaf
+        .Held(slot) => .Held(slot)
+        .Add { a, b } => .Add { a: moved(a, from, to), b: moved(b, from, to) }
+        .Sub { a, b } => .Sub { a: moved(a, from, to), b: moved(b, from, to) }
+        .Mul { a, b } => .Mul { a: moved(a, from, to), b: moved(b, from, to) }
+        .Scale { a, by } => .Scale { a: moved(a, from, to), by }
+        .Matmul { a, b } => .Matmul { a: moved(a, from, to), b: moved(b, from, to) }
+        .MatmulT { a, b } => .MatmulT { a: moved(a, from, to), b: moved(b, from, to) }
+        .Transpose { a, d0, d1 } => .Transpose { a: moved(a, from, to), d0, d1 }
+        .Reshape(a) => .Reshape { a: moved(a, from, to) }
+        .Slice { a, dim, start } => .Slice { a: moved(a, from, to), dim, start }
+        .Concat { parts, dim } => .Concat { parts: [moved(p, from, to) for p in parts], dim }
+        .Sum(a) => .Sum { a: moved(a, from, to) }
+        .Activate { a, kind } => .Activate { a: moved(a, from, to), kind }
+        .Softmax(a) => .Softmax { a: moved(a, from, to) }
+        .CausalMask(a) => .CausalMask { a: moved(a, from, to) }
+        .Mask { a, keep } => .Mask { a: moved(a, from, to), keep: keep.clone() }
+        .TopK { a, k } => .TopK { a: moved(a, from, to), k }
+        .LayerNorm { a, gain, bias, eps } => .LayerNorm { a: moved(a, from, to), gain: moved(gain, from, to), bias: moved(bias, from, to), eps }
+        .RmsNorm { a, gain, eps } => .RmsNorm { a: moved(a, from, to), gain: moved(gain, from, to), eps }
+        .Rotary { a, start, base } => .Rotary { a: moved(a, from, to), start, base }
+        .RepeatHeads { a, times } => .RepeatHeads { a: moved(a, from, to), times }
+        .Dropout { a, rate, seed } => .Dropout { a: moved(a, from, to), rate, seed }
+        .Embedding { table, ids, padding } => .Embedding { table: moved(table, from, to), ids: ids.clone(), padding }
+        .Scatter { a, ids } => .Scatter { a: moved(a, from, to), ids: ids.clone() }
+        .CrossEntropy { logits, targets, skip, counted } => .CrossEntropy { logits: moved(logits, from, to), targets: targets.clone(), skip, counted }
+    }
+}
+
+/// Whether an operation that reads a stored tensor as `how` uses it without decoding it first.
+priv fn reads_stored(how: u8, value: Tensor) -> bool {
+    how == USED_BY_MATMUL || how == USED_BY_MATMUL_T || (how == USED_BY_LOOKUP && !value.transposed)
+}
+
+/// `op`, with every stored parameter that it can't read directly replaced by a decoded leaf.
+priv fn decode_inputs(mut t: Tape, move op: Op) -> Op {
+    let decoded: Vec<(u64, Tensor)> = []
+    if t.params is .Some(p) {
+        for (id, how) in op.inputs() {
+            if id < t.base && p.values[id].dtype != .F32 && !reads_stored(how, p.values[id]) { decoded.push((id, p.values[id].to_f32())) }
+        }
+    }
+    for (id, value) in move decoded {
+        let copy = t.leaf(move value)
+        op = op.rewired(id, copy.id)
+    }
+    op
+}
+
+/// For each parameter, the `USED_BY_` bits of every operation recorded so far that reads it. A
+/// lazy tape (`Params.graph`) of one call finds them for a whole model without computing.
+pub fn Tape.weight_uses(t: Tape) -> Vec<u8> {
+    let uses = Vec.filled<u8>(t.base, 0)
+    for op in t.ops {
+        for (id, how) in op.inputs() {
+            if id < t.base { uses[id] = uses[id] | how }
+        }
+    }
+    uses
+}
+
+/// How a parameter used as `uses` (bits of `weight_uses`) should be stored as `dtype`: `None`
+/// keeps it as it is, `Some(transposed)` converts it. Only matrices that matrix products or
+/// lookups read are converted. Quantized types also leave out tables that are only looked up,
+/// and choose the layout that keeps each block inside one dot product.
+pub fn storage_for(uses: u8, shape: [u64], dtype: Dtype) -> Option<bool> {
+    if dtype == .F32 || uses == 0 || uses & USED_OTHERWISE != 0 || shape.len() != 2 { return .None }
+    if dtype.is_half() { return .Some(false) }
+    if uses == USED_BY_LOOKUP { return .None }
+    let as_columns = uses & USED_BY_MATMUL != 0
+    if as_columns && uses != USED_BY_MATMUL { return .None }
+    let summed = if as_columns { shape[0] } else { shape[1] }
+    if summed % dtype.block() != 0 { return .None }
+    .Some(as_columns)
+}
+
+/// Stores every parameter that `storage_for` picks as `dtype`, one at a time, so the model
+/// never needs room for two copies. `uses` comes from `Tape.weight_uses`. Parameters without
+/// values yet (`Params.blank`) are left alone. Fails if `dtype` can't be written.
+pub fn Params.store_as(mut p: Params, uses: [u8], dtype: Dtype) fails { ShapeError } { p.store_each(uses, Vec.filled<Dtype>(p.values.len(), dtype))? }
+
+/// `store_as` with a type for each parameter.
+pub fn Params.store_each(mut p: Params, uses: [u8], dtypes: [Dtype]) fails { ShapeError } {
+    for i in 0..std.num.min(std.num.min(uses.len(), dtypes.len()), p.values.len()) {
+        if !dtypes[i].can_encode() { fail ShapeError.Stored { op: "store_as", dtype: dtypes[i] } }
+        if p.values[i].dtype == .F32 && p.values[i].data.len() != numel(p.values[i].shape) { continue }
+        let .Some(transposed) = storage_for(uses[i], p.values[i].shape, dtypes[i]) else { continue }
+        let converted = p.values[i].to_dtype(dtypes[i], transposed)?
+        p.values[i] = move converted
+    }
+}
+
+/// Bytes that the values of every parameter take.
+pub fn Params.memory(p: Params) -> u64 {
+    let n: u64 = 0
+    for v in p.values { n += v.memory() }
+    n
+}
+
+/// The first parameter stored in another type than `F32`, which can't be trained.
+pub fn Params.first_stored(p: Params) -> Option<u64> {
+    for i in 0..p.values.len() {
+        if p.values[i].dtype != .F32 { return .Some(i) }
+    }
+    .None
+}

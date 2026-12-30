@@ -1,0 +1,90 @@
+// Kernel: small and one-row products use 8-lane FMA over whole rows; larger ones go to gemm_add.
+// Reference: torch/kernels_tests.blood#ref_matmul
+// Test: torch/kernels_tests.blood#matmul kernels match the scalar reference across sizes
+namespace torch
+
+/// `y += alpha * x`.
+@inline
+priv fn axpy(alpha: f32, x: [f32], mut y: [f32]) requires x.len() == y.len() {
+    let n = x.len()
+    let va = std.simd.f32x8.splat(alpha)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let r = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i))
+        std.simd.f32x8.store_slice(r, mut y, i)
+        i += 8
+    }
+    while i < n {
+        y[i] = std.f32.fma(alpha, x[i], y[i])
+        i += 1
+    }
+}
+
+/// The sum of `x[i] * y[i]`.
+@inline
+pub fn dot(x: [f32], y: [f32]) -> f32 requires x.len() == y.len() {
+    let n = x.len()
+    let acc = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0
+    while i + 8 <= n {
+        acc = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i), acc)
+        i += 8
+    }
+    let total = std.simd.f32x8.reduce_add(acc)
+    while i < n {
+        total = std.f32.fma(x[i], y[i], total)
+        i += 1
+    }
+    total
+}
+
+/// Products with fewer multiplications than this skip `gemm_add`, whose packing costs more than
+/// it saves on them.
+priv const SMALL_PRODUCT: u64 = 32768
+
+/// Whether `m x k` by `k x n` goes to the unpacked loops. One row, as in generating a token at a
+/// time, always does: it reads the matrix once, which packing would do too.
+priv fn is_small(m: u64, k: u64, n: u64) -> bool { m == 1 || m * k * n < SMALL_PRODUCT }
+
+/// `c += a * b`, where `a` is `m x k`, `b` is `k x n` and `c` is `m x n`. `scratch` is lent to
+/// `gemm_add`; pass the same one for every matrix of a batch.
+priv fn matmul_add(m: u64, k: u64, n: u64, a: [f32], b: [f32], mut c: [f32], mut scratch: GemmScratch) {
+    if is_small(m, k, n) { small_matmul_add(m, k, n, a, b, mut c) } else { gemm_add(m, n, k, a, Strided { rows: k, cols: 1 }, b, Strided { rows: n, cols: 1 }, mut c, mut scratch) }
+}
+
+/// `da += g * transpose(b)`: the gradient of `matmul_add` for `a`, given `g` for `c`.
+priv fn matmul_grad_left(m: u64, k: u64, n: u64, g: [f32], b: [f32], mut da: [f32], mut scratch: GemmScratch) {
+    if is_small(m, k, n) { small_matmul_grad_left(m, k, n, g, b, mut da) } else { gemm_add(m, k, n, g, Strided { rows: n, cols: 1 }, b, Strided { rows: 1, cols: n }, mut da, mut scratch) }
+}
+
+/// `db += transpose(a) * g`: the gradient of `matmul_add` for `b`, given `g` for `c`.
+priv fn matmul_grad_right(m: u64, k: u64, n: u64, a: [f32], g: [f32], mut db: [f32], mut scratch: GemmScratch) {
+    if is_small(m, k, n) { small_matmul_grad_right(m, k, n, a, g, mut db) } else { gemm_add(k, n, m, a, Strided { rows: 1, cols: k }, g, Strided { rows: n, cols: 1 }, mut db, mut scratch) }
+}
+
+/// `matmul_add` without packing.
+priv fn small_matmul_add(m: u64, k: u64, n: u64, a: [f32], b: [f32], mut c: [f32]) {
+    for i in 0..m {
+        for p in 0..k {
+            axpy(a[i * k + p], b[p * n..(p + 1) * n], mut c[i * n..(i + 1) * n])
+        }
+    }
+}
+
+/// `matmul_grad_left` without packing.
+priv fn small_matmul_grad_left(m: u64, k: u64, n: u64, g: [f32], b: [f32], mut da: [f32]) {
+    for i in 0..m {
+        for p in 0..k {
+            da[i * k + p] += dot(g[i * n..(i + 1) * n], b[p * n..(p + 1) * n])
+        }
+    }
+}
+
+/// `matmul_grad_right` without packing.
+priv fn small_matmul_grad_right(m: u64, k: u64, n: u64, a: [f32], g: [f32], mut db: [f32]) {
+    for i in 0..m {
+        for p in 0..k {
+            axpy(a[i * k + p], g[i * n..(i + 1) * n], mut db[p * n..(p + 1) * n])
+        }
+    }
+}

@@ -1,0 +1,83 @@
+/// A sequence-to-sequence Transformer with its embeddings and output layer: an `Encoder` joined to a
+/// `Decoder`. `torch.nn.Transformer` is PyTorch's, which takes and gives vectors.
+namespace torch.models
+
+/// An encoder and a decoder that turn a source sequence into a target sequence.
+pub struct Seq2Seq {
+    priv source_embed: torch.nn.Embedding
+    priv target_embed: torch.nn.Embedding
+    priv encoder: Encoder
+    priv decoder: Decoder
+    priv head: torch.nn.Linear
+    priv pad: u64
+}
+
+/// `pad` is the token that fills short sequences in both vocabularies.
+pub fn Seq2Seq.new(mut p: torch.Params, name: str, source_vocab: u64, target_vocab: u64, pad: u64, c: TransformerConfig, mut rng: std.rand.Rng) -> Seq2Seq requires c.is_valid() {
+    let source_embed = torch.nn.Embedding.new(mut p, "${name}.source_embed", source_vocab, c.width, mut rng)
+    let target_embed = torch.nn.Embedding.new(mut p, "${name}.target_embed", target_vocab, c.width, mut rng)
+    let encoder = Encoder.new(mut p, "${name}.encoder", c, mut rng)
+    let decoder = Decoder.with_memory(mut p, "${name}.decoder", c, mut rng)
+    let head = normal_linear(mut p, "${name}.head", c.width, target_vocab, true, mut rng)
+    Seq2Seq { source_embed, target_embed, encoder, decoder, head, pad }
+}
+
+priv fn Seq2Seq.encode(m: Seq2Seq, mut t: torch.Tape, source: [u64], batch: u64) -> Memory fails { torch.ShapeError } {
+    let keep = [id != m.pad for id in source]
+    let x = embed_batch(m.source_embed, mut t, "source", source, batch)?
+    let values = m.encoder.forward(mut t, x, keep)?
+    Memory { values, keep }
+}
+
+/// Logits for the token after each target position, as `[target.len(), target_vocab]`. Both hold
+/// `batch` equally long sequences laid end to end, with padding only at the end of each.
+pub fn Seq2Seq.logits(m: Seq2Seq, mut t: torch.Tape, source: [u64], target: [u64], batch: u64) -> torch.Var fails { torch.ShapeError } {
+    let memory = m.encode(mut t, source, batch)?
+    let y = embed_batch(m.target_embed, mut t, "target", target, batch)?
+    let h = m.decoder.decode(mut t, y, memory)?
+    let width = t.shape(h)[2]
+    let rows = t.reshape(h, [target.len().to_i64(), width.to_i64()])?
+    m.head.forward(mut t, rows)?
+}
+
+/// The mean loss of a batch, ignoring padding, plus any penalties the layers added.
+pub fn Seq2Seq.loss(m: Seq2Seq, mut t: torch.Tape, b: torch.PairBatch) -> torch.Var fails { torch.ShapeError } {
+    let out = m.logits(mut t, b.source, b.target_in, b.batch)?
+    let loss = t.cross_entropy(out, b.target_out, torch.CrossEntropyOptions { ignore_index: .Some(m.pad) })?
+    t.with_penalties(loss)?
+}
+
+/// Trains on one batch and returns its loss from before the update. `max_norm` limits the joint norm
+/// of the gradients, as `torch.optim.clip_grad_norm_` does; `.None` leaves them alone.
+pub fn Seq2Seq.train_step(m: Seq2Seq, mut p: torch.Params, mut opt: torch.optim.Adam, b: torch.PairBatch, max_norm: Option<f32>) -> f32 fails { torch.ShapeError } {
+    let t = p.training_tape(opt.steps())
+    let loss = m.loss(mut t, b)?
+    t.backward(loss)?
+    let value = t.value(loss).data[0]
+    let grads = torch.Tape.into_param_grads(move t)
+    torch.optim.clip_if_asked(mut grads, max_norm)
+    opt.step(mut p, grads)
+    value
+}
+
+/// The most likely target for `source`, one token at a time from `start` until `stop` or `limit`
+/// tokens. Neither `start` nor `stop` is in the result.
+pub fn Seq2Seq.generate(m: Seq2Seq, p: torch.Params, source: [u64], start: u64, stop: u64, limit: u64) -> Vec<u64> fails { torch.ShapeError } {
+    let keep = [id != m.pad for id in source]
+    let target: Vec<u64> = [start]
+    let cache = torch.Cache.new()
+    for i in 0..limit {
+        let t = p.tape()
+        cache.begin()
+        let memory: Option<torch.Var> = .None
+        if i == 0 { memory = .Some(m.encode(mut t, source, 1)?.values) }
+        let y = embed_batch(m.target_embed, mut t, "target", [target[i]], 1)?
+        let h = m.decoder.decode_cached(mut t, y, memory, keep, mut cache)?
+        let out = m.head.forward(mut t, h)?
+        cache.commit(t, 1)
+        let next = most_likely(t.value(out).data)
+        if next == stop { break }
+        target.push(next)
+    }
+    target[1..target.len()].to_vec()
+}

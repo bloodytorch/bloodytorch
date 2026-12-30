@@ -1,0 +1,17 @@
+/// `torch.cuda`: runs `torch` models on an NVIDIA GPU. It calls the driver's own library, so no
+/// CUDA toolkit is needed; the GPU programs are PTX text written by `asm.blood` and `kernels.blood`.
+Package {
+    name: "torch.cuda"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "torch", caps: [] }
+        Dep { name: "torch.nn", caps: [] }
+        Dep { name: "torch.models", caps: [] }
+        Dep { name: "torch.optim", caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: ["cu*", "mempcpy"]
+        linux: Link { libs: ["cuda"], ld_flags: ["-L/usr/lib/wsl/lib", "-Wl,-rpath,/usr/lib/wsl/lib"] }
+    }
+}

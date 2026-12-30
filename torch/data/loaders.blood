@@ -1,0 +1,194 @@
+/// Data loaders: seeded batches of token sequences, optionally prepared by other threads.
+namespace torch.data
+
+@derive(Copy, Eq, Show)
+pub struct LoaderOptions {
+    pub batch_size: u64 = 1
+    /// Hand out the items in a new random order each epoch, rather than in their own.
+    pub shuffle: bool = false
+    /// Leave out a last batch smaller than `batch_size`.
+    pub drop_last: bool = false
+    /// Decides the random orders.
+    pub seed: u64 = 0
+}
+
+/// Hands out item numbers in batches, one epoch at a time.
+priv struct Sampler { order: Vec<u64>, at: u64, options: LoaderOptions, rng: std.rand.Rng }
+
+priv fn Sampler.new(count: u64, options: LoaderOptions) -> Sampler {
+    let s = Sampler { order: [i for i in 0..count], at: 0, options, rng: std.rand.seeded(options.seed) }
+    s.restart()
+    s
+}
+
+priv fn Sampler.restart(mut s: Sampler) {
+    s.at = 0
+    if s.options.shuffle { s.rng.shuffle(mut s.order) }
+}
+
+/// The next batch of item numbers. `None` ends the epoch, and the call after it starts another.
+priv fn Sampler.next(mut s: Sampler) -> Option<Vec<u64>> {
+    let len = std.num.min(s.options.batch_size, s.order.len() - s.at)
+    if len == 0 || (s.options.drop_last && len < s.options.batch_size) {
+        s.restart()
+        return .None
+    }
+    let picked = s.order[s.at..s.at + len].to_vec()
+    s.at += len
+    .Some(move picked)
+}
+
+/// Every batch left in the epoch, ending it.
+priv fn Sampler.rest(mut s: Sampler) -> Vec<Vec<u64>> {
+    let plan: Vec<Vec<u64>> = []
+    while s.next() is .Some(picked) { plan.push(picked) }
+    plan
+}
+
+/// Something that can build any batch from item numbers, on any thread.
+priv trait BatchSource<B> {
+    fn build(s: Self, picked: [u64]) -> B
+}
+
+/// Batches that each worker finishes ahead of the one in use.
+priv const AHEAD: u64 = 2
+
+/// Calls `body` with the batches of `plan` in order, while `workers` tasks build the next ones.
+/// Worker `w` builds batches `w`, `w + workers` and so on, so the order never depends on timing.
+/// Fails `Cancelled` if the scope of the calling task is cancelled before the last batch. `B` must
+/// own what it holds (`std.Storable`): Blood 0.0.26 refuses the move into `body` without it.
+priv fn each_built<B: std.Portable + std.Storable, S: BatchSource<B> + std.Shareable>(s: S, plan: [Vec<u64>], workers: u64, body: (move B) -> Result<(), torch.ShapeError>) needs { std.tasks.Tasks } fails { torch.ShapeError, std.tasks.Cancelled } {
+    let lanes: Vec<std.sync.Channel<B>> = [std.sync.Channel.new(AHEAD) for _i in 0..workers]
+    let result: Result<(), torch.ShapeError> = .Ok(())
+    let cancelled = false
+    scope {
+        let producer = fork {
+            std.tasks.for_n_unordered(workers, workers) { w =>
+                let k = w
+                while k < plan.len() {
+                    if lanes[w].send(BatchSource.build(s, plan[k])).is_err() { break }
+                    k += workers
+                }
+            }
+        }
+        for k in 0..plan.len() {
+            // The lanes close only after this loop, so a closed one means a cancelled scope.
+            let batch = lanes[k % workers].recv() catch {
+                std.sync.ChannelClosed { .. } => {
+                    cancelled = true
+                    break
+                }
+            }
+            result = body(move batch)
+            if result.is_err() { break }
+        }
+        // After a failure this also stops workers that are waiting for room.
+        for l in lanes { std.sync.Channel.close(l) }
+        producer.join_ok()
+    }
+    for l in move lanes { std.sync.Channel.release(move l) }
+    result?
+    if cancelled { fail std.tasks.Cancelled {} }
+}
+
+/// Next-token training windows over one long token sequence.
+pub struct WindowLoader { priv ids: Vec<u64>, priv window: u64, priv stride: u64, priv sampler: Sampler }
+
+/// Windows of `window` tokens that start `stride` apart; a stride equal to `window` doesn't
+/// overlap them. Tokens at the end that don't fill a window are left out.
+pub fn WindowLoader.new(move ids: Vec<u64>, window: u64, stride: u64, options: LoaderOptions) -> WindowLoader requires window > 0 && stride > 0 && options.batch_size > 0 {
+    let count: u64 = if ids.len() > window { (ids.len() - window - 1) / stride + 1 } else { 0 }
+    WindowLoader { ids, window, stride, sampler: Sampler.new(count, options) }
+}
+
+/// Number of windows in an epoch.
+pub fn WindowLoader.len(l: WindowLoader) -> u64 { l.sampler.order.len() }
+
+/// The next batch. `None` ends the epoch, and the call after it starts another.
+pub fn WindowLoader.next(mut l: WindowLoader) -> Option<torch.WindowBatch> {
+    let .Some(picked) = l.sampler.next() else { return .None }
+    .Some(build_windows(l, picked))
+}
+
+/// Calls `body` with each batch left in the epoch, in the same order as `next`, while `workers`
+/// tasks prepare later ones. Stops at the first failure.
+pub fn WindowLoader.each_batch(mut l: WindowLoader, workers: u64, body: (move torch.WindowBatch) -> Result<(), torch.ShapeError>) needs { std.tasks.Tasks } fails { torch.ShapeError, std.tasks.Cancelled } requires workers > 0 {
+    let plan = l.sampler.rest()
+    each_built<torch.WindowBatch, WindowLoader>(l, plan, workers, body)?
+}
+
+impl BatchSource<torch.WindowBatch> for WindowLoader {
+    fn build(s: Self, picked: [u64]) -> torch.WindowBatch { build_windows(s, picked) }
+}
+
+priv fn build_windows(l: WindowLoader, picked: [u64]) -> torch.WindowBatch {
+    let ids: Vec<u64> = []
+    let targets: Vec<u64> = []
+    for w in picked {
+        let at = w * l.stride
+        for i in at..at + l.window {
+            ids.push(l.ids[i])
+            targets.push(l.ids[i + 1])
+        }
+    }
+    torch.WindowBatch { ids, targets, batch: picked.len() }
+}
+
+@derive(Eq, Show)
+pub struct Pair { pub source: Vec<u64>, pub target: Vec<u64> }
+
+/// The tokens with a special meaning, which the pairs themselves must not contain.
+@derive(Copy, Eq, Show)
+pub struct SpecialTokens { pub pad: u64, pub start: u64, pub stop: u64 }
+
+/// Sequence-to-sequence batches.
+pub struct PairLoader { priv pairs: Vec<Pair>, priv special: SpecialTokens, priv sampler: Sampler }
+
+pub fn PairLoader.new(move pairs: Vec<Pair>, special: SpecialTokens, options: LoaderOptions) -> PairLoader requires options.batch_size > 0 {
+    let count = pairs.len()
+    PairLoader { pairs, special, sampler: Sampler.new(count, options) }
+}
+
+/// Number of pairs in an epoch.
+pub fn PairLoader.len(l: PairLoader) -> u64 { l.pairs.len() }
+
+/// The next batch. `None` ends the epoch, and the call after it starts another.
+pub fn PairLoader.next(mut l: PairLoader) -> Option<torch.PairBatch> {
+    let .Some(picked) = l.sampler.next() else { return .None }
+    .Some(build_pairs(l, picked))
+}
+
+/// Like `WindowLoader.each_batch`.
+pub fn PairLoader.each_batch(mut l: PairLoader, workers: u64, body: (move torch.PairBatch) -> Result<(), torch.ShapeError>) needs { std.tasks.Tasks } fails { torch.ShapeError, std.tasks.Cancelled } requires workers > 0 {
+    let plan = l.sampler.rest()
+    each_built<torch.PairBatch, PairLoader>(l, plan, workers, body)?
+}
+
+impl BatchSource<torch.PairBatch> for PairLoader {
+    fn build(s: Self, picked: [u64]) -> torch.PairBatch { build_pairs(s, picked) }
+}
+
+priv fn build_pairs(l: PairLoader, picked: [u64]) -> torch.PairBatch {
+    let source_len: u64 = 1
+    let target_len: u64 = 0
+    for k in picked {
+        source_len = std.num.max(source_len, l.pairs[k].source.len())
+        target_len = std.num.max(target_len, l.pairs[k].target.len())
+    }
+    let source: Vec<u64> = []
+    let target_in: Vec<u64> = []
+    let target_out: Vec<u64> = []
+    for k in picked {
+        source.append_copy(l.pairs[k].source)
+        for _i in l.pairs[k].source.len()..source_len { source.push(l.special.pad) }
+        target_in.push(l.special.start)
+        target_in.append_copy(l.pairs[k].target)
+        target_out.append_copy(l.pairs[k].target)
+        target_out.push(l.special.stop)
+        for _i in l.pairs[k].target.len()..target_len {
+            target_in.push(l.special.pad)
+            target_out.push(l.special.pad)
+        }
+    }
+    torch.PairBatch { source, target_in, target_out, batch: picked.len() }
+}

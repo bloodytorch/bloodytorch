@@ -1,0 +1,136 @@
+/// Measures what storing a model's weights in another type costs: memory, speed, and how well
+/// it still predicts a text (its perplexity: lower is better, and the same for the same model).
+/// The model is a Hugging Face folder or a `.gguf` file.
+///
+///     blood run --release torch.examples.quality.main -- ~/models/gpt2 book.txt --dtype q8_0
+///     blood run --release torch.examples.quality.main -- model.gguf book.txt --tokenizer tokenizer.json
+namespace torch.examples.quality
+
+priv const USAGE: str = "usage: quality MODEL TEXT_FILE [--dtype f32|f16|bf16|q8_0|q4_0] [--tokenizer FILE] [--tokens N] [--window N] [--generate N] [--prompt TEXT] [--pure]"
+
+priv struct Options {
+    model: str
+    text: str
+    dtype: torch.Dtype = .F32
+    tokenizer: str = ""
+    /// Tokens of the text to predict, in windows of `window`.
+    tokens: u64 = 512
+    window: u64 = 128
+    generate: u64 = 16
+    prompt: str = "The weather today is"
+    /// Stores the output layer as `dtype` too, instead of at `Q8_0` for 4-bit types.
+    pure: bool = false
+}
+
+/// `None` when the arguments don't match `USAGE`.
+priv fn parse_options(args: [str]) -> Option<Options> {
+    if args.len() < 2 { return .None }
+    let o = Options { model: args[0].clone(), text: args[1].clone() }
+    let i: u64 = 2
+    while i < args.len() {
+        if args[i] == "--pure" {
+            o.pure = true
+            i += 1
+            continue
+        }
+        if i + 1 >= args.len() { return .None }
+        let value = args[i + 1].clone()
+        if args[i] == "--dtype" {
+            o.dtype = torch.Dtype.parse(value) ?? return .None
+            if !o.dtype.can_encode() { return .None }
+        } else if args[i] == "--tokenizer" {
+            o.tokenizer = value
+        } else if args[i] == "--prompt" {
+            o.prompt = value
+        } else {
+            let n = std.num.parse_u64(value) catch {
+                std.Malformed { .. } => return .None
+                std.Overflow { .. } => return .None
+            }
+            if args[i] == "--tokens" { o.tokens = n } else if args[i] == "--window" { o.window = n } else if args[i] == "--generate" { o.generate = n } else { return .None }
+        }
+        i += 2
+    }
+    if o.window < 2 { return .None }
+    .Some(move o)
+}
+
+priv fn refuse(what: str, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("can't load $what: $why")
+    1
+}
+
+/// The model, and the tokenizer from `--tokenizer` or the model's folder.
+priv fn load(o: Options) -> (torch.text.Tokenizer, torch.hub.Pretrained) needs { std.sys.Fs } fails { std.sys.IoError, torch.io.CheckpointError, torch.text.TokenizerError, torch.ShapeError } {
+    let gguf = o.model.ends_with(".gguf")
+    let path = if o.tokenizer != "" { o.tokenizer.clone() } else if gguf { std.path.join(std.path.parent(o.model) ?? ".", "tokenizer.json") } else { "${o.model}/tokenizer.json" }
+    let tokenizer = torch.text.Tokenizer.load(path)?
+    if !gguf { return (tokenizer, torch.hub.Pretrained.load_with(o.model, o.dtype, o.pure)?) }
+    let m = torch.hub.Pretrained.load_gguf(o.model)?
+    if o.dtype != .F32 { m.model.store_weights_as(mut m.params, m.model.storage_types(m.params, o.dtype, o.pure))? }
+    (tokenizer, m)
+}
+
+/// The mean loss of predicting each token of `ids` from the ones before it in its window.
+priv fn mean_loss(m: torch.hub.Pretrained, ids: [u64], window: u64) -> f64 fails { torch.ShapeError } {
+    let total = 0.0
+    let counted: u64 = 0
+    let at: u64 = 0
+    while at + 1 < ids.len() {
+        let end = std.num.min(at + window, ids.len() - 1)
+        let t = m.params.tape()
+        let loss = m.model.loss(mut t, ids[at..end], ids[at + 1..end + 1], 1)?
+        total += t.value(loss).data[0].to_f64() * (end - at).to_f64()
+        counted += end - at
+        at = end
+    }
+    total / counted.to_f64()
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError } {
+    let .Some(o) = parse_options(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let started = std.perf.now_ns()
+    let loaded = load(o) catch {
+        std.sys.IoError { .. } => return refuse(o.model, "can't read its files")
+        torch.io.CheckpointError.Malformed { why } => return refuse(o.model, why)
+        torch.io.CheckpointError.Missing { name } => return refuse(o.model, "$name is missing")
+        torch.io.CheckpointError.Unexpected { name } => return refuse(o.model, "unexpected $name")
+        torch.io.CheckpointError.Different { name, model, file, .. } => return refuse(o.model, "$name should be $model but is $file")
+        torch.io.CheckpointError.Unmarked { name, .. } => return refuse(o.model, "nothing says which way round $name is")
+        torch.io.CheckpointError.Unsupported { what } => return refuse(o.model, "unsupported: $what")
+        torch.text.TokenizerError.Malformed { why } => return refuse(o.model, why)
+        torch.text.TokenizerError.Unsupported { what } => return refuse(o.model, "unsupported: $what")
+        torch.ShapeError.Stored { op, dtype } => return refuse(o.model, "$op: ${dtype.name()}")
+        _ => ?
+    }
+    let (tokenizer, m) = move loaded
+    let load_ms = (std.perf.now_ns() - started) / 1000000
+    let types: Map<str, u64> = Map.new()
+    for i in 0..m.params.len() {
+        let name = m.params.value(i).dtype.name()
+        types.insert(name.clone(), (types.lookup(name) ?? 0) + 1)
+    }
+    let mib = m.params.memory().to_f64() / 1048576.0
+    std.sys.Stdio.write_out("weights: ${std.text.show(types)}, ${std.f64.round(mib)} MiB, loaded in $load_ms ms\n")?
+    let text = std.sys.Fs.read_text(o.text) catch {
+        std.sys.IoError { .. } => return refuse(o.text, "can't read it")
+        std.Malformed { .. } => return refuse(o.text, "it isn't UTF-8 text")
+    }
+    let all = tokenizer.encode(text)
+    let ids = all[0..std.num.min(all.len(), o.tokens + 1)].to_vec()
+    let begun = std.perf.now_ns()
+    let loss = mean_loss(m, ids, o.window)?
+    let seconds = (std.perf.now_ns() - begun).to_f64() / 1.0e9
+    std.sys.Stdio.write_out("perplexity ${std.f64.exp(loss)} over ${ids.len() - 1} tokens, ${(ids.len() - 1).to_f64() / seconds} tokens/s\n")?
+    let out = tokenizer.encode(o.prompt)
+    let rng = std.rand.seeded(0)
+    let cache = torch.Cache.new()
+    let gen_begun = std.perf.now_ns()
+    m.model.generate_with(m.params, mut out, o.generate, m.config.context, 0.0f32, mut rng, mut cache)?
+    let per_token = (std.perf.now_ns() - gen_begun) / std.num.max(o.generate, 1) / 1000000
+    std.sys.Stdio.write_out("$per_token ms per generated token: ${tokenizer.decode(out)}\n")?
+    0
+}

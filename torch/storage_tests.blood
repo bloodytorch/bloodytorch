@@ -1,0 +1,223 @@
+namespace torch
+
+test "every f16 value comes back unchanged from f32" {
+    for bits in 0u32..65536 {
+        let h = bits.to_u16()
+        let x = from_f16_bits(h)
+        if x.is_nan() { assert from_f16_bits(f16_bits(x)).is_nan() } else { assert f16_bits(x) == h }
+    }
+}
+
+test "every bf16 value comes back unchanged from f32" {
+    for bits in 0u32..65536 {
+        let h = bits.to_u16()
+        let x = from_bf16_bits(h)
+        if x.is_nan() { assert from_bf16_bits(bf16_bits(x)).is_nan() } else { assert bf16_bits(x) == h }
+    }
+}
+
+/// Between each finite half value and the next of the same sign: the exact midpoint goes to the
+/// one whose last bit is 0, and the floats on either side of it go to the nearer one.
+priv fn rounds_to_nearest_even(encode_bits: (f32) -> u16, decode_bits: (u16) -> f32, last_finite: u16) -> bool {
+    for sign in [0u16, 0x8000] {
+        for low in 0u16..last_finite {
+            let (h, next) = (sign | low, sign | (low + 1))
+            // Adding the two first would overflow near the largest bf16.
+            let middle = decode_bits(h) + (decode_bits(next) - decode_bits(h)) / 2.0f32
+            let even = if low % 2 == 0 { h } else { next }
+            let towards_zero = std.f32.from_bits(middle.to_bits() - 1)
+            let away = std.f32.from_bits(middle.to_bits() + 1)
+            if encode_bits(middle) != even || encode_bits(towards_zero) != h || encode_bits(away) != next { return false }
+        }
+    }
+    true
+}
+
+test "f16 and bf16 round halfway values to even and the rest to nearest" {
+    assert rounds_to_nearest_even({ x => f16_bits(x) }, { b => from_f16_bits(b) }, 0x7bff)
+    assert rounds_to_nearest_even({ x => bf16_bits(x) }, { b => from_bf16_bits(b) }, 0x7f7f)
+    assert f16_bits(65520.0f32) == 0x7c00
+    assert from_bf16_bits(bf16_bits(1.0e38f32)) > 0.99e38f32
+}
+
+/// The largest error of `dtype` on random rows, relative to each block's largest magnitude.
+priv fn worst_error(dtype: Dtype) -> f32 fails { ShapeError } {
+    let rng = std.rand.seeded(3)
+    let x = Tensor.randn([4, 64], 2.0f32, mut rng)
+    x.data[5] = 0.0f32
+    for i in 64..96 { x.data[i] = 0.0f32 }
+    let stored = x.to_dtype(dtype, false)?
+    let back = stored.to_f32()
+    let worst = 0.0f32
+    for b in 0..x.data.len() / 32 {
+        let top = 0.0f32
+        for i in 32 * b..32 * b + 32 { top = std.f32.max(top, x.data[i].abs()) }
+        for i in 32 * b..32 * b + 32 {
+            if top > 0.0f32 { worst = std.f32.max(worst, (back.data[i] - x.data[i]).abs() / top) } else if back.data[i] != 0.0f32 { return 1.0f32 }
+        }
+    }
+    worst
+}
+
+test "quantized blocks stay within half a step of the values" {
+    // One step is the largest magnitude over 127 for Q8_0, and over 8 for Q4_0, whose most
+    // negative step is one wider. The scale itself is rounded to f16, which can add 127 or 8
+    // times its rounding, at most 2^-11 of the largest magnitude.
+    assert worst_error(.Q8_0)? <= 0.5f32 / 127.0f32 + 0.0005f32
+    assert worst_error(.Q4_0)? <= 1.0f32 / 8.0f32 + 0.0005f32
+    assert worst_error(.F16)? <= 0.0005f32
+    assert worst_error(.BF16)? <= 0.004f32
+}
+
+test "Q8_0 and Q4_0 blocks have the GGUF layout" {
+    let x = Tensor.from_vec([1, 32], [if i == 3 { -2.0f32 } else { i.to_f32() / 31.0f32 } for i in 0u64..32])?
+    let q8 = x.to_dtype(.Q8_0, false)?
+    assert q8.packed.len() == 34
+    assert from_f16_bits(q8.packed[0].to_u16() | (q8.packed[1].to_u16() << 8)) == from_f16_bits(f16_bits(2.0f32 / 127.0f32))
+    assert q8.packed[2 + 3].to_i8() == -127i8
+    assert q8.packed[2 + 31] == 64u8
+    let q4 = x.to_dtype(.Q4_0, false)?
+    assert q4.packed.len() == 18
+    // The scale is `-2 / -8`, so -2 is 0 and 1 is 4 + 8 = 12 (clamped from 12.5 + 0.5 rounding).
+    assert q4.packed[2 + 3] & 15 == 0u8
+    assert q4.packed[2 + 15] >> 4 == 12u8
+}
+
+priv fn check_block(dtype: Dtype, bytes: Vec<u8>, sum: f32, picks: [u64], values: [f32]) {
+    let t = Tensor.from_packed([dtype.block()], dtype, bytes.clone(), false) catch { _ => {
+        assert false
+        return
+    } }
+    let plain = t.to_f32()
+    let total = 0.0f32
+    for v in plain.data { total += v }
+    assert (total - sum).abs() <= 1.0e-4f32 * (1.0f32 + sum.abs())
+    for i in 0..picks.len() { assert (plain.data[picks[i]] - values[i]).abs() <= 1.0e-5f32 * (1.0f32 + values[i].abs()) }
+}
+
+test "Q4_K, Q6_K, Q5_0 and Q4_1 blocks decode as llama.cpp does" {
+    check_block(.Q4_K, [76u8, 34, 156, 28, 127, 26, 80, 57, 190, 240, 126, 194, 52, 127, 6, 110, 208, 143, 93, 199, 81, 36, 71, 227, 64, 67, 0, 2, 107, 110, 84, 85, 148, 160, 101, 104, 93, 100, 196, 152, 11, 184, 212, 84, 74, 135, 33, 169, 154, 1, 173, 33, 158, 181, 156, 246, 161, 94, 246, 241, 90, 29, 131, 11, 183, 206, 9, 214, 187, 192, 4, 231, 23, 92, 100, 60, 125, 236, 176, 181, 128, 236, 55, 188, 151, 18, 221, 46, 106, 174, 185, 75, 174, 141, 47, 159, 162, 156, 90, 40, 76, 158, 247, 82, 24, 41, 207, 16, 121, 176, 128, 233, 215, 74, 28, 16, 252, 171, 106, 66, 67, 211, 54, 86, 222, 190, 76, 30, 215, 150, 72, 232, 86, 232, 249, 162, 245, 140, 149, 240, 206, 75, 57, 193], 618.8910522460938f32, [0u64, 1, 15, 16, 31, 37, 64, 100, 128, 200, 255], [-0.279083251953125f32, 11.34307861328125f32, 3.594970703125f32, 2.820159912109375f32, 6.6942138671875f32, 0.4234619140625f32, 1.688690185546875f32, 6.3001708984375f32, -0.1575469970703125f32, 0.73968505859375f32, 1.823089599609375f32])
+    check_block(.Q6_K, [91u8, 255, 173, 92, 45, 251, 139, 184, 32, 182, 17, 156, 186, 143, 248, 135, 150, 174, 91, 5, 242, 128, 166, 140, 237, 147, 182, 178, 140, 176, 209, 179, 88, 230, 186, 171, 72, 85, 101, 185, 244, 144, 40, 213, 87, 215, 154, 138, 14, 100, 81, 225, 92, 112, 92, 21, 241, 115, 84, 27, 68, 56, 162, 92, 247, 99, 18, 212, 238, 179, 194, 36, 104, 121, 191, 0, 179, 207, 142, 209, 58, 191, 18, 154, 48, 151, 173, 150, 180, 66, 214, 209, 189, 239, 72, 80, 195, 244, 101, 68, 46, 179, 0, 195, 55, 166, 72, 166, 192, 219, 221, 115, 252, 149, 245, 194, 196, 81, 133, 154, 254, 128, 212, 10, 163, 157, 251, 146, 73, 244, 12, 62, 227, 125, 150, 20, 69, 200, 6, 245, 140, 124, 242, 18, 125, 250, 137, 79, 146, 150, 252, 243, 60, 8, 64, 153, 144, 172, 151, 13, 237, 179, 184, 67, 18, 1, 129, 233, 55, 97, 7, 219, 218, 246, 197, 243, 200, 100, 151, 238, 33, 155, 1, 221, 146, 241, 159, 73, 84, 244, 254, 169, 78, 217, 24, 35, 117, 136, 43, 32, 13, 170, 219, 35, 207, 249, 25, 63, 89, 26], 66.34974479675293f32, [0u64, 1, 15, 16, 31, 37, 64, 100, 128, 200, 255], [-1.2087821960449219f32, -4.109859466552734f32, 1.6922950744628906f32, 1.2087821960449219f32, 1.5714168548583984f32, 1.5621185302734375f32, -9.791135787963867f32, 2.6655197143554688f32, -0.36263465881347656f32, -3.341197967529297f32, 1.7573833465576172f32])
+    check_block(.Q5_0, [139u8, 44, 149, 224, 76, 93, 94, 211, 82, 34, 109, 22, 55, 194, 36, 143, 29, 60, 204, 68, 5, 221], -3.90411376953125f32, [0u64, 1, 15, 16, 31], [0.9937744140625f32, -0.92279052734375f32, 0.92279052734375f32, -0.78082275390625f32, -0.21295166015625f32])
+    check_block(.Q4_1, [168u8, 42, 102, 182, 180, 191, 28, 70, 150, 77, 148, 112, 134, 32, 120, 130, 145, 68, 120, 190], -1.616455078125f32, [0u64, 1, 15, 16, 31], [-0.19189453125f32, 0.380126953125f32, 0.328125f32, 0.172119140625f32, 0.172119140625f32])
+}
+
+test "a tensor refuses bytes that aren't whole blocks of its shape" {
+    let short = try Tensor.from_packed([2, 32], .Q8_0, Vec.filled<u8>(67, 0), false)
+    assert short is .Err(ShapeError.Mismatch { .. })
+    let ragged = try Tensor.from_packed([2, 20], .Q4_0, Vec.filled<u8>(36, 0), false)
+    assert ragged is .Err(ShapeError.Invalid { .. })
+    let tall = try Tensor.from_packed([3, 2, 32], .Q8_0, Vec.filled<u8>(204, 0), true)
+    assert tall is .Err(ShapeError.Invalid { .. })
+    assert (try Tensor.zeros([2, 32]).to_dtype(.Q4_K, false)) is .Err(ShapeError.Stored { .. })
+}
+
+/// `a * w`, `a * transpose(w)` and a lookup in `w` with `w` stored as `dtype`, next to the same
+/// with the decoded `w` as `f32`. The largest difference over the largest output.
+priv fn stored_vs_plain(dtype: Dtype, transposed: bool) -> f32 fails { ShapeError } {
+    let rng = std.rand.seeded(11)
+    let a = Tensor.randn([3, 64], 1.0f32, mut rng)
+    let w = Tensor.randn([64, 64], 1.0f32, mut rng)
+    let stored = Params.new()
+    let sw = stored.add("w", w.to_dtype(dtype, transposed)?)
+    let plain = Params.new()
+    let pw = plain.add("w", stored.value(0).to_f32())
+    let st = stored.tape()
+    let pt = plain.tape()
+    let worst = 0.0f32
+    let top = 0.0f32
+    for kind in 0u64..3 {
+        let (sx, px) = (st.leaf(a.clone()), pt.leaf(a.clone()))
+        let (so, po) = match kind {
+            0 => (st.matmul(sx, sw)?, pt.matmul(px, pw)?)
+            1 => (st.matmul_transposed(sx, sw)?, pt.matmul_transposed(px, pw)?)
+            _ => (st.embedding(sw, [3, 0, 63])?, pt.embedding(pw, [3, 0, 63])?)
+        }
+        let (u, v) = (st.value(so).data.view_of(), pt.value(po).data.view_of())
+        assert u.len() == v.len()
+        for i in 0..u.len() {
+            worst = std.f32.max(worst, (u[i] - v[i]).abs())
+            top = std.f32.max(top, v[i].abs())
+        }
+    }
+    worst / top
+}
+
+test "stored matrix products match the decoded weights" {
+    for dtype in [Dtype.F16, .BF16, .Q8_0, .Q4_0] {
+        for transposed in [false, true] {
+            let error = stored_vs_plain(dtype, transposed)?
+            // Q8_0 and Q4_0 also round the left side to 8 bits.
+            let allowed = if dtype.is_half() { 1.0e-5f32 } else { 0.02f32 }
+            assert error <= allowed
+        }
+    }
+}
+
+test "other operations read a stored weight through a decoded copy" {
+    let p = Params.new()
+    let w = p.add("w", Tensor.from_vec([2, 2], [1.0f32, 2.0f32, 3.0f32, 4.0f32])?.to_dtype(.BF16, false)?)
+    let t = p.tape()
+    let x = t.leaf(Tensor.full([2, 2], 0.5f32))
+    let y = t.add(x, w)?
+    assert t.value(y).data == [1.5f32, 2.5f32, 3.5f32, 4.5f32]
+    let s = t.sum(w)
+    assert t.value(s).data == [10.0f32]
+}
+
+test "backward refuses to train stored weights" {
+    let p = Params.new()
+    let w = p.add("w", Tensor.full([32, 2], 1.0f32).to_dtype(.Q8_0, true)?)
+    let t = p.tape()
+    let x = t.leaf(Tensor.full([1, 32], 1.0f32))
+    let y = t.matmul(x, w)?
+    let loss = t.sum(y)
+    // The left side is rounded to Q8_0 too, so the sum is near 64 but not exact.
+    assert (t.value(loss).data[0] - 64.0f32).abs() < 0.01f32
+    let result = try t.backward(loss)
+    assert result is .Err(ShapeError.Stored { dtype: .Q8_0, .. })
+}
+
+test "store_as converts only the matrices that products and lookups read" {
+    let p = Params.new()
+    let table = p.add("table", Tensor.full([5, 32], 0.25f32))
+    let up = p.add("up", Tensor.full([32, 64], 0.5f32))
+    let bias = p.add("bias", Tensor.full([64], 0.1f32))
+    let head = p.add("head", Tensor.full([3, 64], 1.0f32))
+    let uses = graph_uses(p, table, up, bias, head)?
+    assert uses == [USED_BY_LOOKUP, USED_BY_MATMUL, USED_OTHERWISE, USED_BY_MATMUL_T]
+    let half = p.clone()
+    half.store_as(uses, .F16)?
+    assert [half.value(i).dtype for i in 0u64..4] == [Dtype.F16, .F16, .F32, .F16]
+    p.store_as(uses, .Q4_0)?
+    assert [p.value(i).dtype for i in 0u64..4] == [Dtype.F32, .Q4_0, .F32, .Q4_0]
+    assert p.value(1).transposed && !p.value(3).transposed
+    assert p.memory() == 4 * 5 * 32 + 64 * 18 + 4 * 64 + 3 * 2 * 18
+}
+
+priv fn graph_uses(p: Params, table: Var, up: Var, bias: Var, head: Var) -> Vec<u8> fails { ShapeError } {
+    let t = p.graph(.None)
+    let x = t.embedding(table, [1, 2])?
+    let h = t.matmul(x, up)?
+    let b = t.add(h, bias)?
+    let _ = t.matmul_transposed(b, head)?
+    t.weight_uses()
+}
+
+test "a cache keeps half-precision entries and hands back f32" {
+    let p = Params.new()
+    let t = p.tape()
+    let c = Cache.with_dtype(.BF16)
+    assert c.next_held(mut t).is_none()
+    let v = t.leaf(Tensor.from_vec([1, 3], [1.0f32, 0.333333f32, -2.0f32])?)
+    c.keep(v)
+    c.commit(t, 1)
+    assert c.memory() == 6
+    let t2 = p.tape()
+    let .Some(back) = c.next_held(mut t2) else {
+        assert false
+        return
+    }
+    assert t2.value(back).dtype == .F32
+    assert t2.value(back).data == [1.0f32, from_bf16_bits(bf16_bits(0.333333f32)), -2.0f32]
+}

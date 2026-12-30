@@ -1,0 +1,254 @@
+/// PyTorch's `MultiheadAttention`: scaled dot-product attention over several heads, with its
+/// parameter names, masks and defaults.
+namespace torch.nn
+
+/// The optional arguments of PyTorch's `MultiheadAttention`, with its defaults. Its `add_bias_kv` and
+/// `add_zero_attn` aren't supported.
+@derive(Copy, Eq, Show)
+pub struct MultiheadAttentionOptions {
+    /// Chance of dropping each attention weight, in training.
+    pub dropout: f32 = 0.0f32
+    pub bias: bool = true
+    /// The width of the keys and of the values, if not `embed_dim`. Either one gives separate
+    /// `q_proj_weight`, `k_proj_weight` and `v_proj_weight` in place of `in_proj_weight`.
+    pub kdim: Option<u64> = .None
+    pub vdim: Option<u64> = .None
+    /// Whether `forward` takes and gives `[batch, time, ..]` rather than `[time, batch, ..]`.
+    pub batch_first: bool = false
+}
+
+/// Which query may look at which key, as PyTorch's `attn_mask`: over `[queries, keys]`, or
+/// `[batch * heads, queries, keys]` for a mask per sequence and head.
+pub enum AttnMask {
+    None
+    /// `true` where a query may **not** look, as in PyTorch.
+    Hide { shape: Vec<u64>, hide: Vec<bool> }
+    /// Added to the scores before softmax, so minus infinity hides.
+    Add { values: torch.Tensor }
+}
+
+/// The optional arguments of `MultiheadAttention.forward`, with PyTorch's defaults.
+pub struct AttentionOptions {
+    /// `[batch, keys]`, or `[keys]` for unbatched input: `true` ignores that key. Empty ignores none.
+    pub key_padding_mask: Vec<bool> = []
+    /// Whether to return the attention weights too.
+    pub need_weights: bool = true
+    pub attn_mask: AttnMask = .None
+    /// Whether the weights are averaged over the heads, `[batch, queries, keys]`, or kept for each,
+    /// `[batch, heads, queries, keys]`.
+    pub average_attn_weights: bool = true
+}
+
+pub struct MultiheadAttention {
+    /// `[3 * embed_dim, embed_dim]`: the query, key and value maps one after another. `None` when
+    /// `kdim` or `vdim` is given.
+    priv in_proj_weight: Option<torch.Var>
+    /// The three maps on their own: `[embed_dim, embed_dim]`, `[embed_dim, kdim]`, `[embed_dim, vdim]`.
+    priv separate: Option<(torch.Var, torch.Var, torch.Var)>
+    /// `[3 * embed_dim]`.
+    priv in_proj_bias: Option<torch.Var>
+    priv out_proj: Linear
+    priv embed_dim: u64
+    priv kdim: u64
+    priv vdim: u64
+    priv heads: u64
+    priv drop: Dropout
+    priv batch_first: bool
+}
+
+priv fn xavier_bound(inputs: u64, outputs: u64) -> f32 { (6.0f32 / (inputs + outputs).to_f32()).sqrt() }
+
+priv fn xavier_weight(mut p: torch.Params, name: str, outputs: u64, inputs: u64, mut rng: std.rand.Rng) -> torch.Var {
+    let w = p.add_uniform(name, [outputs, inputs], xavier_bound(inputs, outputs), mut rng)
+    p.mark_linear(w)
+    w
+}
+
+/// The input maps start Xavier uniform and the output map uniform within `1 / sqrt(embed_dim)`, as
+/// in PyTorch; every bias starts at 0.
+pub fn MultiheadAttention.new(mut p: torch.Params, name: str, embed_dim: u64, num_heads: u64, mut rng: std.rand.Rng, options: MultiheadAttentionOptions = MultiheadAttentionOptions {}) -> MultiheadAttention requires num_heads > 0 && embed_dim > 0 && embed_dim % num_heads == 0 && options.dropout >= 0.0f32 && options.dropout <= 1.0f32 {
+    let e = embed_dim
+    let kdim = options.kdim ?? e
+    let vdim = options.vdim ?? e
+    let in_proj_weight: Option<torch.Var> = .None
+    let separate: Option<(torch.Var, torch.Var, torch.Var)> = .None
+    if kdim == e && vdim == e {
+        // One matrix of `[3e, e]`, whose fans are those of the whole.
+        in_proj_weight = .Some(xavier_weight(mut p, "${name}.in_proj_weight", 3 * e, e, mut rng))
+    } else {
+        let q = xavier_weight(mut p, "${name}.q_proj_weight", e, e, mut rng)
+        let k = xavier_weight(mut p, "${name}.k_proj_weight", e, kdim, mut rng)
+        let v = xavier_weight(mut p, "${name}.v_proj_weight", e, vdim, mut rng)
+        separate = .Some((q, k, v))
+    }
+    let in_proj_bias: Option<torch.Var> = if options.bias { .Some(p.add_full("${name}.in_proj_bias", [3 * e], 0.0f32)) } else { .None }
+    let out_weight = p.add_uniform("${name}.out_proj.weight", [e, e], 1.0f32 / e.to_f32().sqrt(), mut rng)
+    p.mark_linear(out_weight)
+    let out_bias: Option<torch.Var> = if options.bias { .Some(p.add_full("${name}.out_proj.bias", [e], 0.0f32)) } else { .None }
+    MultiheadAttention { in_proj_weight, separate, in_proj_bias, out_proj: Linear { weight: out_weight, bias: out_bias }, embed_dim: e, kdim, vdim, heads: num_heads, drop: Dropout.new(options.dropout), batch_first: options.batch_first }
+}
+
+/// `x * transpose(rows from..from + count of w) + the same part of the bias`.
+priv fn project_part(a: MultiheadAttention, mut t: torch.Tape, x: torch.Var, w: torch.Var, from: u64, count: u64) -> torch.Var fails { torch.ShapeError } {
+    let y = t.matmul_transposed(x, w)?
+    let .Some(b) = a.in_proj_bias else { return y }
+    let part = t.narrow(b, 0, from.to_i64(), count)?
+    t.add(y, part)?
+}
+
+/// Query, key and value after their maps, each `[batch, time, embed_dim]`. Self-attention takes one
+/// product with the whole `in_proj_weight`, and attention to another sequence two.
+priv fn project_all(a: MultiheadAttention, mut t: torch.Tape, q: torch.Var, k: torch.Var, v: torch.Var, same_qkv: bool, same_kv: bool) -> (torch.Var, torch.Var, torch.Var) fails { torch.ShapeError } {
+    let e = a.embed_dim
+    let ei = e.to_i64()
+    if a.separate is .Some((wq, wk, wv)) {
+        return (project_part(a, mut t, q, wq, 0, e)?, project_part(a, mut t, k, wk, e, e)?, project_part(a, mut t, v, wv, 2 * e, e)?)
+    }
+    let .Some(w) = a.in_proj_weight else { fail torch.ShapeError.Invalid { op: "attention without weights", shape: [] } }
+    if same_qkv {
+        let all = project_part(a, mut t, q, w, 0, 3 * e)?
+        return (t.narrow(all, -1, 0, e)?, t.narrow(all, -1, ei, e)?, t.narrow(all, -1, 2 * ei, e)?)
+    }
+    let wq = t.narrow(w, 0, 0, e)?
+    let pq = project_part(a, mut t, q, wq, 0, e)?
+    if same_kv {
+        let wkv = t.narrow(w, 0, ei, 2 * e)?
+        let kv = project_part(a, mut t, k, wkv, e, 2 * e)?
+        return (pq, t.narrow(kv, -1, 0, e)?, t.narrow(kv, -1, ei, e)?)
+    }
+    let wk = t.narrow(w, 0, ei, e)?
+    let wv = t.narrow(w, 0, 2 * ei, e)?
+    (pq, project_part(a, mut t, k, wk, e, e)?, project_part(a, mut t, v, wv, 2 * e, e)?)
+}
+
+/// `[batch, time, width]` to `[batch, heads, time, width / heads]`.
+priv fn heads_of(mut t: torch.Tape, x: torch.Var, heads: u64) -> torch.Var fails { torch.ShapeError } {
+    let s = t.shape(x).to_vec()
+    let split = t.reshape(x, [s[0].to_i64(), s[1].to_i64(), heads.to_i64(), (s[2] / heads).to_i64()])?
+    t.transpose(split, 1, 2)?
+}
+
+/// `x` as `[batch, time, width]`: from `[time, batch, width]` unless `batch_first`, and from
+/// `[time, width]` when unbatched.
+priv fn batch_major(a: MultiheadAttention, mut t: torch.Tape, x: torch.Var, batched: bool) -> torch.Var fails { torch.ShapeError } {
+    if !batched {
+        let s = t.shape(x).to_vec()
+        return t.reshape(x, [1, s[0].to_i64(), s[1].to_i64()])?
+    }
+    if a.batch_first { x } else { t.transpose(x, 0, 1)? }
+}
+
+/// For every score of `[batch, heads, queries, keys]`, whether a mask hides it, and the numbers the
+/// float mask adds, if there is one. Fails if a mask has the wrong shape.
+priv fn mask_scores(o: AttentionOptions, heads: u64, batch: u64, queries: u64, keys: u64) -> (Vec<bool>, Option<Vec<f32>>) fails { torch.ShapeError } {
+    let n = batch * heads * queries * keys
+    let hidden = Vec.filled<bool>(if o.key_padding_mask.is_empty() && o.attn_mask is .None { 0 } else { n }, false)
+    if !o.key_padding_mask.is_empty() && o.key_padding_mask.len() != batch * keys { fail torch.ShapeError.Mismatch { op: "key_padding_mask", left: [batch, keys], right: [o.key_padding_mask.len()] } }
+    // A mask over `[queries, keys]` repeats for every sequence and head.
+    let per_head = match o.attn_mask {
+        .None => 0
+        .Hide { shape, .. } => mask_planes(shape, heads, batch, queries, keys)?
+        .Add(values) => mask_planes(values.shape, heads, batch, queries, keys)?
+    }
+    let is_float = o.attn_mask is .Add(_)
+    let added = Vec.filled<f32>(if is_float { n } else { 0 }, 0.0f32)
+    for b in 0..batch {
+        for h in 0..heads {
+            let plane = if per_head == 1 { 0 } else { b * heads + h }
+            for q in 0..queries {
+                for k in 0..keys {
+                    let i = ((b * heads + h) * queries + q) * keys + k
+                    let m = (plane * queries + q) * keys + k
+                    if !o.key_padding_mask.is_empty() && o.key_padding_mask[b * keys + k] { hidden[i] = true }
+                    match o.attn_mask {
+                        .Hide { hide, .. } => if hide[m] { hidden[i] = true }
+                        .Add(values) => added[i] = values.data[m]
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+    (move hidden, if is_float { .Some(move added) } else { .None })
+}
+
+/// How many `[queries, keys]` planes a mask of `shape` has: 1, or one per sequence and head.
+priv fn mask_planes(shape: [u64], heads: u64, batch: u64, queries: u64, keys: u64) -> u64 fails { torch.ShapeError } {
+    if shape.to_vec() == [queries, keys] { return 1 }
+    if shape.to_vec() == [batch * heads, queries, keys] { return batch * heads }
+    fail torch.ShapeError.Mismatch { op: "attn_mask", left: [batch * heads, queries, keys], right: shape.to_vec() }
+}
+
+/// Lets each query read from the keys and values. `query` is `[time, batch, embed_dim]` (or
+/// `[batch, time, embed_dim]` with `batch_first`, or `[time, embed_dim]` unbatched); `key` and
+/// `value` have their own time, which may be 0, and widths `kdim` and `vdim`. Returns the output, in
+/// the layout of `query`, and the attention weights if `need_weights`.
+///
+/// A query that the masks leave no key gets NaN with `need_weights`, and zeros before the output map
+/// without, as in PyTorch.
+pub fn MultiheadAttention.forward(a: MultiheadAttention, mut t: torch.Tape, query: torch.Var, key: torch.Var, value: torch.Var, options: AttentionOptions = AttentionOptions {}) -> (torch.Var, Option<torch.Var>) fails { torch.ShapeError } {
+    let qs = t.shape(query).to_vec()
+    let ks = t.shape(key).to_vec()
+    let vs = t.shape(value).to_vec()
+    let batched = qs.len() == 3
+    let rank_ok = (qs.len() == 3 || qs.len() == 2) && ks.len() == qs.len() && vs.len() == qs.len()
+    if !rank_ok || qs[qs.len() - 1] != a.embed_dim || ks[ks.len() - 1] != a.kdim || vs[vs.len() - 1] != a.vdim { fail torch.ShapeError.Mismatch { op: "multi-head attention", left: qs, right: ks } }
+    let same_qkv = query.id == key.id && key.id == value.id
+    let same_kv = key.id == value.id
+    let q_in = batch_major(a, mut t, query, batched)?
+    let k_in = if same_qkv { q_in } else { batch_major(a, mut t, key, batched)? }
+    let v_in = if same_kv { k_in } else { batch_major(a, mut t, value, batched)? }
+    let (batch, queries, keys) = (t.shape(q_in)[0], t.shape(q_in)[1], t.shape(k_in)[1])
+    if t.shape(k_in)[0] != batch || t.shape(v_in)[0] != batch || t.shape(v_in)[1] != keys { fail torch.ShapeError.Mismatch { op: "multi-head attention", left: t.shape(k_in).to_vec(), right: t.shape(v_in).to_vec() } }
+    let (pq, pk, pv) = project_all(a, mut t, q_in, k_in, v_in, same_qkv, same_kv)?
+    let hq = heads_of(mut t, pq, a.heads)?
+    let hk = heads_of(mut t, pk, a.heads)?
+    let hv = heads_of(mut t, pv, a.heads)?
+    let kt = t.transpose(hk, 2, 3)?
+    let raw = t.matmul(hq, kt)?
+    let scores = t.scale(raw, 1.0f32 / (a.embed_dim / a.heads).to_f32().sqrt())
+    let (hidden, added) = mask_scores(options, a.heads, batch, queries, keys)?
+    // Without the weights, a query that sees no key reads nothing, as PyTorch's fused path does:
+    // its row keeps its scores, and the softmax is multiplied by 0 there.
+    let blind: Vec<bool> = []
+    if !options.need_weights && (!hidden.is_empty() || added.is_some()) {
+        for row in 0..batch * a.heads * queries {
+            let sees = false
+            for k in 0..keys {
+                let i = row * keys + k
+                let shut = (!hidden.is_empty() && hidden[i]) || (added is .Some(v) && v[i] == -std.f32.INFINITY)
+                if !shut { sees = true }
+            }
+            blind.push(!sees)
+        }
+    }
+    let any_blind = blind.contains(true)
+    let shape4 = [batch, a.heads, queries, keys]
+    if added is .Some(v) {
+        let values = v.clone()
+        if any_blind { for i in 0..values.len() { if blind[i / keys] { values[i] = 0.0f32 } } }
+        let by = t.leaf(torch.Tensor.from_vec(shape4, move values)?)
+        scores = t.add(scores, by)?
+    }
+    if !hidden.is_empty() {
+        let keep = [!hidden[i] || (any_blind && blind[i / keys]) for i in 0..hidden.len()]
+        scores = t.mask(scores, move keep)?
+    }
+    let weights = t.softmax(scores)?
+    if any_blind {
+        let shown = [if blind[i / keys] { 0.0f32 } else { 1.0f32 } for i in 0..torch.numel(shape4)]
+        let by = t.leaf(torch.Tensor.from_vec(shape4, move shown)?)
+        weights = t.mul(weights, by)?
+    }
+    let dropped = a.drop.forward(mut t, weights)?
+    let mixed = t.matmul(dropped, hv)?
+    let by_time = t.transpose(mixed, 1, 2)?
+    let joined = t.reshape(by_time, [batch.to_i64(), queries.to_i64(), a.embed_dim.to_i64()])?
+    let out = a.out_proj.forward(mut t, joined)?
+    let result = if !batched { t.reshape(out, [queries.to_i64(), a.embed_dim.to_i64()])? } else if a.batch_first { out } else { t.transpose(out, 0, 1)? }
+    if !options.need_weights { return (result, .None) }
+    let w = if options.average_attn_weights { t.mean_dims(dropped, [1])? } else { dropped }
+    if batched { return (result, .Some(w)) }
+    let ws = t.shape(w).to_vec()
+    (result, .Some(t.reshape(w, [d.to_i64() for d in ws[1..ws.len()]])?))
+}

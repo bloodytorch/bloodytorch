@@ -1,0 +1,137 @@
+namespace torch.nn
+
+test "a linear layer stores [outputs, inputs] and computes x * transpose(weight) + bias" {
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let l = Linear.new(mut p, "l", 3, 2, mut rng)
+    assert p.name(0) == "l.weight" && p.value(0).shape == [2, 3]
+    assert p.name(1) == "l.bias" && p.value(1).shape == [2]
+    assert p.is_linear(0) && !p.is_linear(1)
+    p.set(0, torch.Tensor.from_vec([2, 3], [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32])?)?
+    p.set(1, torch.Tensor.from_vec([2], [10.0f32, 20.0f32])?)?
+    let t = p.tape()
+    let x = t.leaf(torch.Tensor.from_vec([1, 2, 3], [1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, -1.0f32])?)
+    let y = l.forward(mut t, x)?
+    assert t.shape(y) == [1, 2, 2]
+    assert t.value(y).data == [11.0f32, 24.0f32, 10.0f32, 23.0f32]
+}
+
+test "a linear layer starts uniform within 1 / sqrt(inputs), as in PyTorch" {
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let _ = Linear.new(mut p, "l", 100, 400, mut rng)
+    for i in 0..2 {
+        let (lowest, highest, sum, squares) = (0.0f32, 0.0f32, 0.0f64, 0.0f64)
+        for x in p.value(i).data {
+            lowest = std.num.min(lowest, x)
+            highest = std.num.max(highest, x)
+            sum += x.to_f64()
+            squares += x.to_f64() * x.to_f64()
+        }
+        let n = p.value(i).data.len().to_f64()
+        assert lowest >= -0.1f32 && lowest < -0.099f32 && highest <= 0.1f32 && highest > 0.099f32
+        // Four standard errors of the mean and of the variance, which should be 0.1 squared over 3.
+        assert (sum / n).abs() < 4.0 * 0.0578 / n.sqrt()
+        assert (squares / n - 0.01 / 3.0).abs() < 4.0 * 0.00299 / n.sqrt()
+    }
+    let blank = torch.Params.blank()
+    let _ = Linear.new(mut blank, "l", 3, 2, mut rng)
+    assert blank.value(0).shape == [2, 3] && blank.value(0).data.is_empty() && blank.value(1).data.is_empty()
+}
+
+/// Whether `got` is within `1e-6` of `want` everywhere.
+priv fn close(got: [f32], want: [f32]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() { if !((got[i] - want[i]).abs() <= 0.000001f32) { return false } }
+    true
+}
+
+test "a linear layer takes a single row, and can have no bias or no inputs" {
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let l = Linear.new(mut p, "l", 2, 1, mut rng, false)
+    let empty = Linear.new(mut p, "none", 0, 3, mut rng)
+    assert p.len() == 3 && p.value(1).shape == [3, 0] && p.value(2).data == [0.0f32, 0.0f32, 0.0f32]
+    p.set(0, torch.Tensor.from_vec([1, 2], [2.0f32, 3.0f32])?)?
+    let t = p.tape()
+    let row = t.leaf(torch.Tensor.from_vec([2], [10.0f32, 1.0f32])?)
+    let y = l.forward(mut t, row)?
+    assert t.value(y).shape == [1] && t.value(y).data == [23.0f32]
+    let nothing = t.leaf(torch.Tensor.zeros([4, 0]))
+    let z = empty.forward(mut t, nothing)?
+    assert t.value(z).shape == [4, 3]
+    assert (try l.forward(mut t, nothing)).is_err()
+}
+
+test "an embedding takes ids of any shape" {
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let e = Embedding.new(mut p, "e", 5, 2, mut rng)
+    let t = p.tape()
+    let flat = e.forward(mut t, [4, 0, 1, 4])?
+    let square = e.forward(mut t, [4, 0, 1, 4], .Some([2, 1, 2]))?
+    assert t.value(flat).shape == [4, 2] && t.value(square).shape == [2, 1, 2, 2]
+    assert t.value(flat).data == t.value(square).data
+    let one = e.forward(mut t, [3], .Some([]))?
+    assert t.value(one).shape == [2] && t.value(one).data == p.value(0).data[6..8].to_vec()
+    assert (try e.forward(mut t, [4, 0, 1], .Some([2, 2]))).is_err()
+}
+
+test "the padding vector of an embedding starts at 0 and gets no gradient" {
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let e = Embedding.new(mut p, "e", 3, 2, mut rng, .Some(1))
+    assert p.value(0).data[2..4].to_vec() == [0.0f32, 0.0f32]
+    // Values set by hand are still used.
+    p.set(0, torch.Tensor.from_vec([3, 2], [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32])?)?
+    let t = p.tape()
+    let y = e.forward(mut t, [1, 2, 1, 0, 2])?
+    assert t.value(y).data == [3.0f32, 4.0f32, 5.0f32, 6.0f32, 3.0f32, 4.0f32, 1.0f32, 2.0f32, 5.0f32, 6.0f32]
+    t.backward(t.sum(y))?
+    assert t.grad(torch.Var { id: 0 }).to_vec() == [1.0f32, 1.0f32, 0.0f32, 0.0f32, 2.0f32, 2.0f32]
+    assert (try e.forward(mut t, [3])).is_err()
+    // A lazy tape records it too, for the GPU.
+    let lazy = p.graph(.None)
+    let rows = e.forward(mut lazy, [1, 0])?
+    assert lazy.shape(rows).to_vec() == [2, 2]
+}
+
+test "the norms have PyTorch's defaults, and can leave out their parameters" {
+    let p = torch.Params.new()
+    let full = LayerNorm.new(mut p, "full", [2, 2])
+    let gain = LayerNorm.new(mut p, "gain", [2, 2], 0.00001f32, true, false)
+    let bare = LayerNorm.new(mut p, "bare", [2, 2], 0.00001f32, false)
+    let rms = RMSNorm.new(mut p, "rms", [2, 2])
+    let bare_rms = RMSNorm.new(mut p, "bare_rms", [2, 2], 0.00000011920929f32, false)
+    assert [p.name(i).to_owned() for i in 0..p.len()] == ["full.weight", "full.bias", "gain.weight", "rms.weight"]
+    assert p.value(0).shape == [2, 2]
+    let t = p.tape()
+    let x = t.leaf(torch.Tensor.from_vec([1, 2, 2], [1.0f32, 2.0f32, 3.0f32, 4.0f32])?)
+    let turned = t.leaf(torch.Tensor.zeros([2, 1, 2]))
+    assert (try bare.forward(mut t, turned)).is_err()
+    // The variance is 1.25, and the mean square 7.5.
+    let want = [-1.3416355f32, -0.4472118f32, 0.4472118f32, 1.3416355f32]
+    for l in [full, gain, bare] {
+        let y = l.forward(mut t, x)?
+        assert t.value(y).shape == [1, 2, 2] && close(t.value(y).data, want)
+    }
+    for l in [rms, bare_rms] {
+        let y = l.forward(mut t, x)?
+        assert close(t.value(y).data, [0.3651484f32, 0.7302967f32, 1.0954452f32, 1.4605935f32])
+    }
+}
+
+test "dropout drops half by default, and everything at 1" {
+    let p = torch.Params.new()
+    let t = p.training_tape(1)
+    let x = t.leaf(torch.Tensor.full([4000], 1.0f32))
+    let half = Dropout.new().forward(mut t, x)?
+    let kept: u64 = 0
+    for v in t.value(half).data {
+        assert v == 0.0f32 || v == 2.0f32
+        if v > 0.0f32 { kept += 1 }
+    }
+    assert kept > 1800 && kept < 2200
+    let none = Dropout.new(1.0f32).forward(mut t, x)?
+    assert t.value(none).data == Vec.filled<f32>(4000, 0.0f32)
+}

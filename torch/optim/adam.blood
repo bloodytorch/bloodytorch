@@ -1,0 +1,137 @@
+/// The Adam optimizer.
+namespace torch.optim
+
+/// The arguments of PyTorch's `torch.optim.Adam`, with the same names and defaults.
+@derive(Copy)
+pub struct AdamOptions {
+    pub lr: f32 = 0.001f32
+    /// How much of the running averages of the gradient, and of its square, each step keeps. In
+    /// `f64` because `1 - 0.999` loses four digits in `f32`.
+    pub betas: (f64, f64) = usual_betas()
+    pub eps: f32 = 0.00000001f32
+    /// Adds this much of the parameter to its gradient (an L2 penalty, not `AdamW`'s decay).
+    pub weight_decay: f32 = 0.0f32
+    /// Divides by the largest average square so far instead of the current one.
+    pub amsgrad: bool = false
+    /// Climbs instead of descending.
+    pub maximize: bool = false
+}
+
+/// A default can't be a tuple, but it can be a call.
+priv fn usual_betas() -> (f64, f64) { (0.9, 0.999) }
+
+/// Whether PyTorch would accept these: nothing negative or NaN, and both betas below 1.
+pub fn AdamOptions.is_valid(o: AdamOptions) -> bool {
+    let (b1, b2) = o.betas
+    o.lr >= 0.0f32 && o.eps >= 0.0f32 && o.weight_decay >= 0.0f32 && b1 >= 0.0 && b1 < 1.0 && b2 >= 0.0 && b2 < 1.0
+}
+
+/// What corrects a running average with decay `beta` for starting at zero, after `steps`.
+priv fn bias_correction(beta: f64, steps: u64) -> f64 { 1.0 / (1.0 - std.f64.pow(beta, steps.to_f64())) }
+
+/// The numbers that one update needs, for the CPU and for `torch.cuda`.
+@derive(Copy)
+pub struct AdamStep {
+    /// The kept share of each average, and the share that comes from the new gradient.
+    pub keep1: f32
+    pub add1: f32
+    pub keep2: f32
+    pub add2: f32
+    /// The learning rate, corrected for the first average starting at zero.
+    pub size: f32
+    pub square_fix: f32
+}
+
+/// The numbers for a parameter's update number `steps`, counted from 1.
+pub fn AdamOptions.at_step(o: AdamOptions, steps: u64) -> AdamStep requires steps > 0 {
+    let (b1, b2) = o.betas
+    AdamStep {
+        keep1: b1.to_f32(), add1: (1.0 - b1).to_f32(), keep2: b2.to_f32(), add2: (1.0 - b2).to_f32()
+        size: (o.lr.to_f64() * bias_correction(b1, steps)).to_f32(), square_fix: bias_correction(b2, steps).to_f32()
+    }
+}
+
+/// Adam (Kingma and Ba, 2015) with bias correction.
+pub struct Adam {
+    /// Can be changed between steps, for a learning-rate schedule.
+    pub options: AdamOptions
+    priv mean: Vec<Vec<f32>>
+    priv square: Vec<Vec<f32>>
+    /// The largest `square` so far; empty until a step with `amsgrad`.
+    priv largest: Vec<Vec<f32>>
+    /// How often each parameter was updated.
+    priv updates: Vec<u64>
+    priv done: u64
+}
+
+/// Create it after every parameter has been added to `p`.
+pub fn Adam.new(p: torch.Params, o: AdamOptions) -> Adam requires o.is_valid() && p.len() > 0 {
+    let zeros = [Vec.filled<f32>(p.value(i).data.len(), 0.0f32) for i in 0..p.len()]
+    Adam { options: o, mean: zeros.clone(), square: move zeros, largest: Vec.filled<Vec<f32>>(p.len(), []), updates: Vec.filled<u64>(p.len(), 0), done: 0 }
+}
+
+/// Number of steps taken, whichever parameters they updated.
+pub fn Adam.steps(o: Adam) -> u64 { o.done }
+
+/// Updates each parameter from its gradient in `grads`. A parameter whose gradient is empty stays as
+/// it is, and so do its running averages: `torch.Tape.into_param_grads` leaves out those that the
+/// loss didn't depend on.
+pub fn Adam.step(mut o: Adam, mut p: torch.Params, grads: [Vec<f32>]) requires o.mean.len() == p.len() && grads.len() == p.len() {
+    o.done += 1
+    for k in 0..p.len() {
+        if grads[k].is_empty() { continue }
+        o.updates[k] += 1
+        if o.options.amsgrad && o.largest[k].is_empty() { o.largest[k] = Vec.filled<f32>(grads[k].len(), 0.0f32) }
+        let w = p.data_mut(k)
+        update(mut w, grads[k], mut o.mean[k], mut o.square[k], mut o.largest[k], o.options, o.options.at_step(o.updates[k]))
+    }
+}
+
+/// `xs[at..at + 8]`, with zeros past the end.
+@inline(always)
+priv fn lanes(xs: [f32], at: u64) -> simd<f32, 8> requires at <= xs.len() {
+    if at + 8 <= xs.len() { return std.simd.f32x8.load_slice(xs, at) }
+    let part: [f32; 8] = [0.0f32; 8]
+    for i in 0..xs.len() - at { part[i] = xs[at + i] }
+    std.simd.f32x8.from_array(part)
+}
+
+/// Writes the lanes of `v` to `out[at..]`, as many as fit.
+@inline(always)
+priv fn put(v: simd<f32, 8>, mut out: [f32], at: u64) requires at <= out.len() {
+    if at + 8 <= out.len() {
+        std.simd.f32x8.store_slice(v, mut out, at)
+        return
+    }
+    let part = std.simd.f32x8.to_array(v)
+    for i in 0..out.len() - at { out[at + i] = part[i] }
+}
+
+/// One update of the parameter `w`, 8 values at a time, with the same operations in the same order
+/// as one at a time. `largest` is only used for `amsgrad`.
+priv fn update(mut w: [f32], grad: [f32], mut mean: [f32], mut square: [f32], mut largest: [f32], o: AdamOptions, a: AdamStep) {
+    let (keep1, add1) = (std.simd.f32x8.splat(a.keep1), std.simd.f32x8.splat(a.add1))
+    let (keep2, add2) = (std.simd.f32x8.splat(a.keep2), std.simd.f32x8.splat(a.add2))
+    let (size, fix) = (std.simd.f32x8.splat(a.size), std.simd.f32x8.splat(a.square_fix))
+    let (eps, decay) = (std.simd.f32x8.splat(o.eps), std.simd.f32x8.splat(o.weight_decay))
+    let decays = o.weight_decay != 0.0f32
+    let i: u64 = 0
+    while i < grad.len() {
+        let g = lanes(grad, i)
+        if o.maximize { g = -g }
+        // Checked first because an infinite parameter times 0 would be NaN.
+        if decays { g = g + decay * lanes(w, i) }
+        let m = keep1 * lanes(mean, i) + add1 * g
+        let s = keep2 * lanes(square, i) + add2 * g * g
+        put(m, mut mean, i)
+        put(s, mut square, i)
+        if o.amsgrad {
+            // Written so that NaN replaces the largest.
+            let l = lanes(largest, i)
+            s = std.simd.f32x8.select(s <= l, l, s)
+            put(s, mut largest, i)
+        }
+        put(lanes(w, i) - size * m / (std.simd.f32x8.sqrt(s * fix) + eps), mut w, i)
+        i += 8
+    }
+}

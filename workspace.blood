@@ -1,0 +1,17 @@
+/// The `torch` library: one package per folder under `torch/`, named after its folder.
+Workspace {
+    members: [
+        "torch"
+        "torch/optim"
+        "torch/nn"
+        "torch/models"
+        "torch/data"
+        "torch/io"
+        "torch/text"
+        "torch/hub"
+        "torch/cuda"
+        "torch/examples"
+        "torch/cuda/examples"
+    ]
+    toolchain: "0.0.25"
+}

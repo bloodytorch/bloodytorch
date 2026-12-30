@@ -1,0 +1,74 @@
+/// Dense row-major `f32` tensors.
+namespace torch
+
+/// Why an operation refused its inputs.
+@derive(Eq, Show)
+pub enum ShapeError {
+    /// The two shapes don't fit together.
+    Mismatch { op: str, left: Vec<u64>, right: Vec<u64> }
+    /// One shape, dimension, range or index is invalid for `op`.
+    Invalid { op: str, shape: Vec<u64> }
+    /// `op` can't use a tensor stored as `dtype`, as when training through quantized weights.
+    Stored { op: str, dtype: Dtype }
+}
+
+/// A row-major array. In an `F32` tensor, `data.len()` is the product of `shape`; any other
+/// `dtype` leaves `data` empty and keeps the encoded values in `packed` (see `dtype.blood`).
+@derive(Eq, Show)
+pub struct Tensor {
+    pub shape: Vec<u64>
+    pub data: Vec<f32>
+    pub dtype: Dtype = .F32
+    /// The values encoded as `dtype`, a stored row after another.
+    pub packed: Vec<u8> = []
+    /// Whether the stored rows are those of the transpose of this 2-D tensor, which puts the
+    /// numbers that a matrix product adds together side by side.
+    pub transposed: bool = false
+}
+
+/// Number of elements in `shape` (1 for a scalar's empty shape).
+pub fn numel(shape: [u64]) -> u64 {
+    let n: u64 = 1
+    for d in shape { n *= d }
+    n
+}
+
+pub fn Tensor.zeros(shape: [u64]) -> Tensor {
+    Tensor { shape: shape.to_vec(), data: Vec.filled<f32>(numel(shape), 0.0f32) }
+}
+
+pub fn Tensor.full(shape: [u64], value: f32) -> Tensor {
+    Tensor { shape: shape.to_vec(), data: Vec.filled<f32>(numel(shape), value) }
+}
+
+/// Fails when `data` doesn't hold exactly the number of elements `shape` needs.
+pub fn Tensor.from_vec(shape: [u64], move data: Vec<f32>) -> Tensor fails { ShapeError } {
+    if data.len() != numel(shape) {
+        fail ShapeError.Mismatch { op: "from_vec", left: shape.to_vec(), right: [data.len()] }
+    }
+    Tensor { shape: shape.to_vec(), data }
+}
+
+/// Normally distributed values with mean 0 and standard deviation `std_dev`.
+pub fn Tensor.randn(shape: [u64], std_dev: f32, mut rng: std.rand.Rng) -> Tensor {
+    let n = numel(shape)
+    let data = Vec.with_capacity<f32>(n)
+    for _i in 0..n { data.push(rng.normal_f32() * std_dev) }
+    Tensor { shape: shape.to_vec(), data }
+}
+
+/// A copy with two dimensions swapped, which `t` must have. Negative ones count from the end.
+pub fn Tensor.transpose(t: Tensor, x: i64, y: i64) -> Tensor requires x >= -t.shape.len().to_i64() && x < t.shape.len().to_i64() && y >= -t.shape.len().to_i64() && y < t.shape.len().to_i64() {
+    let i = dim_at(t.shape.len(), x) ?? 0
+    let j = dim_at(t.shape.len(), y) ?? 0
+    if i == j { return t.clone() }
+    let d0 = std.num.min(i, j)
+    let d1 = std.num.max(i, j)
+    let shape = t.shape.clone()
+    shape[d0] = t.shape[d1]
+    shape[d1] = t.shape[d0]
+    Tensor { shape, data: swap_dims(t.shape, t.data, d0, d1) }
+}
+
+/// Number of dimensions.
+pub fn Tensor.rank(t: Tensor) -> u64 { t.shape.len() }

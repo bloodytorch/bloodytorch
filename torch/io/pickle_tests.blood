@@ -1,0 +1,99 @@
+namespace torch.io
+
+/// The pickle `torch.save({name: tensor})` writes for a 2 x 3 tensor of `class`, with the given
+/// function name and first stride.
+priv fn sample_pickle(function: str, stride: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0x80, 2, '}', 'q', 0, '(', 'X', 1, 0, 0, 0, 'w', 'q', 1])
+    b.push_str("ctorch._utils\n${function}\n")
+    b.push_bytes(['q', 2, '(', '('])
+    b.push_bytes(['X', 7, 0, 0, 0])
+    b.push_str("storage")
+    b.push_str("ctorch\nFloatStorage\n")
+    b.push_bytes(['X', 1, 0, 0, 0, '0', 'X', 3, 0, 0, 0, 'c', 'p', 'u', 'K', 8, 't', 'Q'])
+    b.push_bytes(['K', 2, 'K', 2, 'K', 3, 0x86, 'K', stride, 'K', 1, 0x86, 0x89])
+    b.push_str("ccollections\nOrderedDict\n")
+    b.push_bytes([')', 'R', 't', 'R', 'u', '.'])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// How `bytes` is refused: `"malformed"`, `"unsupported"`, or `"accepted"`.
+priv fn verdict(move bytes: Vec<u8>) -> str {
+    match try unpickle(move bytes) {
+        .Ok(_) => "accepted"
+        .Err(.Malformed { .. }) => "malformed"
+        .Err(.Unsupported { .. }) => "unsupported"
+        .Err(_) => "other"
+    }
+}
+
+test "a pickled state dict lists its tensors" {
+    let found: Vec<(str, PickledArray)> = []
+    collect_arrays(unpickle(sample_pickle("_rebuild_tensor_v2", 3))?, "", mut found)?
+    assert found.len() == 1 && found[0].0 == "w"
+    let a = found[0].1.clone()
+    assert a.dtype == "F32" && a.key == "0" && a.offset == 2 && a.shape == [2, 3]
+}
+
+test "pickles that call anything else, or are cut short, are refused" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("cos\nsystem\n")
+    b.push_bytes(['(', 'X', 2, 0, 0, 0, 'l', 's', 't', 'R', '.'])
+    assert verdict(std.bytes.Bytes.into_vec(move b)) == "unsupported"
+    assert verdict(sample_pickle("_rebuild_other", 3)) == "unsupported"
+    // A transposed tensor has other strides.
+    assert verdict(sample_pickle("_rebuild_tensor_v2", 1)) == "unsupported"
+    let whole = sample_pickle("_rebuild_tensor_v2", 3)
+    for n in 0..whole.len() { assert verdict(whole[0..n].to_vec()) != "accepted" }
+}
+
+test "a pickle can't grow without limit" {
+    // Each step stores a pair of the previous value with itself.
+    let b: Vec<u8> = [0x80, 2, 'K', 1, 0x85, 'q', 0]
+    for _i in 0..60 { b.append_copy(['h', 0, 'h', 0, 0x86, 'q', 0]) }
+    b.push('.')
+    assert verdict(move b) == "malformed"
+}
+
+test "a pickle can't nest values without limit" {
+    // A tuple in a tuple, and so on. Walking or freeing that would use up the stack.
+    let tuples: Vec<u8> = [0x80, 2, 'K', 1]
+    for _i in 0..200_000 { tuples.push(0x85) }
+    tuples.push('.')
+    assert verdict(move tuples) == "malformed"
+    let dicts: Vec<u8> = [0x80, 2]
+    for _i in 0..200_000 { dicts.append_copy(['}', 'K', 1]) }
+    for _i in 0..200_000 { dicts.push('s') }
+    dicts.push('.')
+    assert verdict(move dicts) != "accepted"
+}
+
+test "sizes that would overflow are refused" {
+    // 2^62 numbers from offset 2^62 of a storage that claims 2^63 - 1.
+    let huge: [u8; 9] = [0x8a, 7, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]
+    let whole = sample_pickle("_rebuild_tensor_v2", 3)
+    // Put the largest number that fits in place of each small one.
+    for at in 0..whole.len() {
+        if whole[at] != 'K' { continue }
+        let b = whole[0..at].to_vec()
+        b.append_copy(huge.to_vec())
+        b.append_copy(whole[at + 2..whole.len()].to_vec())
+        // Only the size of the storage may be that large, which the archive then contradicts.
+        let verdict = verdict(move b)
+        assert verdict == "accepted" || verdict == "malformed" || verdict == "unsupported"
+    }
+}
+
+test "no single wrong byte in a pickle traps" {
+    let whole = sample_pickle("_rebuild_tensor_v2", 3)
+    let seen: u64 = 0
+    for at in 0..whole.len() {
+        for value in 0..256u64 {
+            let b = whole.clone()
+            b[at] = value.to_u8()
+            assert verdict(move b) != "other"
+            seen += 1
+        }
+    }
+    assert seen == 256 * whole.len()
+}

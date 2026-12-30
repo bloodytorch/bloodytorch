@@ -1,0 +1,129 @@
+/// The feed-forward part of a Transformer block: one network, or a mixture of experts.
+namespace torch.models
+
+/// Two linear layers with an activation between them, optionally gated.
+@derive(Copy)
+pub struct FeedForward {
+    priv up: torch.nn.Linear
+    priv gate: Option<torch.nn.Linear>
+    priv down: torch.nn.Linear
+    priv activation: torch.Activation
+}
+
+pub fn FeedForward.new(mut p: torch.Params, name: str, c: TransformerConfig, mut rng: std.rand.Rng) -> FeedForward requires c.is_valid() {
+    let inner = inner_width(c)
+    let up = normal_linear(mut p, "${name}.up", c.width, inner, c.bias, mut rng)
+    let gate: Option<torch.nn.Linear> = if c.gated { .Some(normal_linear(mut p, "${name}.gate", c.width, inner, c.bias, mut rng)) } else { .None }
+    let down = normal_linear(mut p, "${name}.down", inner, c.width, c.bias, mut rng)
+    FeedForward { up, gate, down, activation: c.activation }
+}
+
+/// `down(activation(up(x)))`, or `down(activation(gate(x)) * up(x))` when gated.
+pub fn FeedForward.forward(f: FeedForward, mut t: torch.Tape, x: torch.Var) -> torch.Var fails { torch.ShapeError } {
+    let wide = f.up.forward(mut t, x)?
+    let active = match f.gate {
+        .Some(gate) => {
+            let g = gate.forward(mut t, x)?
+            let open = t.activate(g, f.activation)
+            t.mul(open, wide)?
+        }
+        .None => t.activate(wide, f.activation)
+    }
+    f.down.forward(mut t, active)?
+}
+
+/// A mixture of experts: a router sends each token to its `top_k` best-scoring networks and
+/// averages their outputs by score.
+pub struct MoE {
+    priv router: torch.nn.Linear
+    priv experts: Vec<FeedForward>
+    priv options: Experts
+}
+
+pub fn MoE.new(mut p: torch.Params, name: str, c: TransformerConfig, options: Experts, mut rng: std.rand.Rng) -> MoE requires c.is_valid() && options.top_k > 0 && options.top_k <= options.count {
+    let router = normal_linear(mut p, "${name}.router", c.width, options.count, false, mut rng)
+    let experts: Vec<FeedForward> = []
+    for i in 0..options.count { experts.push(FeedForward.new(mut p, "${name}.experts.${i}", c, mut rng)) }
+    MoE { router, experts, options }
+}
+
+/// Row `i` of the 2-D `x` times element `i` of `by`.
+priv fn scale_rows(mut t: torch.Tape, x: torch.Var, by: torch.Var) -> torch.Var fails { torch.ShapeError } {
+    let flat = t.reshape(by, [t.shape(x)[0].to_i64()])?
+    let columns = t.transpose(x, 0, 1)?
+    let scaled = t.mul(columns, flat)?
+    t.transpose(scaled, 0, 1)?
+}
+
+/// Maps `[.., width]` to the same shape. An ordinary tape runs each expert only on its own tokens;
+/// a lazy one, which can't see the scores yet, runs every expert on every token. Both give the
+/// same result, and either way an expert that no token chose gets no gradient.
+pub fn MoE.forward(m: MoE, mut t: torch.Tape, x: torch.Var) -> torch.Var fails { torch.ShapeError } {
+    let shape = t.shape(x).to_vec()
+    let width = torch.last_dim(shape)
+    if width == 0 { fail torch.ShapeError.Invalid { op: "moe", shape } }
+    let rows = torch.numel(shape) / width
+    let flat = t.reshape(x, [rows.to_i64(), width.to_i64()])?
+    let scores = m.router.forward(mut t, flat)?
+    if t.is_training() { add_balance_penalty(mut t, scores, m.options)? }
+    let best = t.top_k(scores, m.options.top_k)?
+    let shares = t.softmax(best)?
+    let total: Option<torch.Var> = .None
+    for e in 0..m.experts.len() {
+        let share = t.narrow(shares, 1, e.to_i64(), 1)?
+        let part = share
+        if t.is_lazy() {
+            let from = t.next_node()
+            let y = m.experts[e].forward(mut t, flat)?
+            t.add_gate(share, from)
+            part = scale_rows(mut t, y, share)?
+        } else {
+            let mine: Vec<u64> = []
+            for r in 0..rows {
+                // Not `> 0`, so that a NaN share is passed on instead of dropped.
+                if t.value(share).data[r] != 0.0f32 { mine.push(r) }
+            }
+            if mine.is_empty() { continue }
+            let picked = t.embedding(flat, mine)?
+            let picked_share = t.embedding(share, mine)?
+            let y = m.experts[e].forward(mut t, picked)?
+            let scaled = scale_rows(mut t, y, picked_share)?
+            part = t.scatter(scaled, mine, rows)?
+        }
+        total = match total {
+            .Some(sum) => .Some(t.add(sum, part)?)
+            .None => .Some(part)
+        }
+    }
+    let .Some(sum) = total else { fail torch.ShapeError.Invalid { op: "moe", shape } }
+    t.reshape(sum, [d.to_i64() for d in shape])?
+}
+
+/// Penalizes uneven use: `balance * count * sum(p * p)`, where `p` is each expert's mean
+/// probability. It is smallest, at `balance`, when every expert is equally likely.
+priv fn add_balance_penalty(mut t: torch.Tape, scores: torch.Var, o: Experts) fails { torch.ShapeError } {
+    let rows = t.shape(scores)[0]
+    let probs = t.softmax(scores)?
+    let each = t.leaf(torch.Tensor.full([1, rows], 1.0f32 / rows.to_f32()))
+    let mean = t.matmul(each, probs)?
+    let squares = t.mul(mean, mean)?
+    let sum = t.sum(squares)
+    let penalty = t.scale(sum, o.balance * o.count.to_f32())
+    t.add_penalty(penalty)
+}
+
+priv enum Feed { Plain { f: FeedForward }, Mixed { m: MoE } }
+
+priv fn new_feed(mut p: torch.Params, name: str, c: TransformerConfig, mut rng: std.rand.Rng) -> Feed {
+    match c.experts {
+        .Some(e) => .Mixed(MoE.new(mut p, name, c, e, mut rng))
+        .None => .Plain(FeedForward.new(mut p, name, c, mut rng))
+    }
+}
+
+priv fn feed(part: Feed, mut t: torch.Tape, x: torch.Var) -> torch.Var fails { torch.ShapeError } {
+    match part {
+        .Plain(f) => f.forward(mut t, x)?
+        .Mixed(m) => m.forward(mut t, x)?
+    }
+}

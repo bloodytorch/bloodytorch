@@ -1,0 +1,385 @@
+namespace torch.hub
+
+/// A `.gguf` file being written, as llama.cpp lays it out: header, metadata, tensor table, then
+/// the tensors, each at a multiple of 32 bytes.
+priv struct Writer {
+    kv: std.bytes.Bytes
+    kv_count: u64
+    table: std.bytes.Bytes
+    data: std.bytes.Bytes
+    tensors: u64
+}
+
+priv fn Writer.new() -> Writer { Writer { kv: std.bytes.Bytes.new(), kv_count: 0, table: std.bytes.Bytes.new(), data: std.bytes.Bytes.new(), tensors: 0 } }
+
+priv fn put_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn pad(mut b: std.bytes.Bytes) { while b.len() % 32 != 0 { b.push_byte(0) } }
+
+priv fn Writer.text(mut w: Writer, key: str, value: str) {
+    put_str(mut w.kv, key)
+    w.kv.push_u32_le(8)
+    put_str(mut w.kv, value)
+    w.kv_count += 1
+}
+
+priv fn Writer.size(mut w: Writer, key: str, value: u64) {
+    put_str(mut w.kv, key)
+    w.kv.push_u32_le(4)
+    w.kv.push_u32_le(value.to_u32())
+    w.kv_count += 1
+}
+
+priv fn Writer.float(mut w: Writer, key: str, value: f32) {
+    put_str(mut w.kv, key)
+    w.kv.push_u32_le(6)
+    w.kv.push_u32_le(value.to_bits())
+    w.kv_count += 1
+}
+
+/// An array of strings, each given as raw bytes so that a test can write invalid UTF-8.
+priv fn Writer.strings(mut w: Writer, key: str, values: [Vec<u8>]) {
+    put_str(mut w.kv, key)
+    w.kv.push_u32_le(9)
+    w.kv.push_u32_le(8)
+    w.kv.push_u64_le(values.len())
+    for v in values {
+        w.kv.push_u64_le(v.len())
+        w.kv.push_bytes(v)
+    }
+    w.kv_count += 1
+}
+
+/// Tensor `name` of ggml type `kind`, whose first dimension varies fastest.
+priv fn Writer.tensor(mut w: Writer, name: str, dims: [u64], kind: u32, bytes: [u8]) {
+    pad(mut w.data)
+    put_str(mut w.table, name)
+    w.table.push_u32_le(dims.len().to_u32())
+    for d in dims { w.table.push_u64_le(d) }
+    w.table.push_u32_le(kind)
+    w.table.push_u64_le(w.data.len())
+    w.data.push_bytes(bytes)
+    w.tensors += 1
+}
+
+priv fn Writer.finish(w: Writer) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("GGUF")
+    out.push_u32_le(3)
+    out.push_u64_le(w.tensors)
+    out.push_u64_le(w.kv_count)
+    out.push_bytes(w.kv)
+    out.push_bytes(w.table)
+    pad(mut out)
+    out.push_bytes(w.data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// ggml's number for `d`.
+priv fn ggml_code(d: torch.Dtype) -> u32 {
+    match d {
+        .F32 => 0
+        .F16 => 1
+        .Q4_0 => 2
+        .Q8_0 => 8
+        .BF16 => 30
+        _ => 99
+    }
+}
+
+priv fn encoded(d: torch.Dtype, values: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    torch.encode(d, values, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// What to put in a test file, and what to get wrong.
+priv struct Variant {
+    /// The type of every matrix.
+    matrices: torch.Dtype = .F32
+    tied: bool = false
+    arch: str = "llama"
+    /// A tensor to leave out.
+    skip: str = ""
+    /// The ggml type to claim for `attn_v`, if not 0, with zeros as its values.
+    odd_type: u32 = 0
+    /// What the metadata claims the feed-forward width is.
+    inner: u64 = 64
+    rope_scaling: str = ""
+    rope_dimensions: u64 = 0
+}
+
+priv fn test_config(inner: u64) -> torch.models.TransformerConfig {
+    torch.models.TransformerConfig {
+        width: 32, heads: 2, layers: 1, context: 16, inner: .Some(inner)
+        activation: .Silu, norm_kind: .Rms, norm_eps: 0.00001f32
+        positions: .Rotary(10000.0f32), kv_heads: .Some(1), gated: true, bias: false
+    }
+}
+
+/// A small Llama-style model with values that differ in every position, so that a mixed-up
+/// name or row shows.
+priv fn test_model(tied: bool) -> (torch.Params, torch.models.LanguageModel<torch.models.Decoder>) fails { torch.ShapeError } {
+    let p = torch.Params.new()
+    let model = build(mut p, Spec { family: .Llama, config: test_config(64), vocab: 16, tied })
+    for i in 0..p.len() {
+        let v = p.value(i).to_owned()
+        for j in 0..v.data.len() { v.data[j] = ((j * 7919 + i * 104729) % 1000).to_f32() / 1000.0f32 - 0.5f32 }
+        p.set(i, move v)?
+    }
+    (p, model)
+}
+
+priv fn values_of(p: torch.Params, name: str) -> torch.Tensor {
+    let .Some(i) = p.find(name) else { return torch.Tensor.zeros([0]) }
+    p.value(i).to_f32()
+}
+
+/// The `[outputs, inputs]` weight `t` as GGUF rows, one for each output. With `heads`, the rows
+/// of each head are interleaved the way llama.cpp's converter does it: file row `2 * j + s` of
+/// a head is row `s * half + j`.
+priv fn file_rows(t: torch.Tensor, heads: u64) -> Vec<f32> {
+    let (outputs, inputs) = (t.shape[0], t.shape[1])
+    let out: Vec<f32> = []
+    for r in 0..outputs {
+        let o = if heads == 0 { r } else {
+            let head = outputs / heads
+            let within = r % head
+            (r / head) * head + (within % 2) * (head / 2) + within / 2
+        }
+        for i in 0..inputs { out.push(t.data[o * inputs + i]) }
+    }
+    out
+}
+
+priv fn Writer.matrix(mut w: Writer, v: Variant, name: str, t: torch.Tensor, heads: u64) {
+    if name == v.skip { return }
+    let rows = file_rows(t, heads)
+    w.tensor(name, [t.shape[1], t.shape[0]], ggml_code(v.matrices), encoded(v.matrices, rows))
+}
+
+priv fn Writer.vector(mut w: Writer, v: Variant, name: str, t: torch.Tensor) {
+    if name == v.skip { return }
+    w.tensor(name, [t.data.len()], 0, encoded(.F32, t.data))
+}
+
+/// The bytes of a `.gguf` file holding the parameters `p` of `test_model`.
+priv fn gguf_file(p: torch.Params, v: Variant) -> Vec<u8> {
+    let w = Writer.new()
+    w.text("general.architecture", v.arch)
+    w.size("llama.embedding_length", 32)
+    w.size("llama.block_count", 1)
+    w.size("llama.attention.head_count", 2)
+    w.size("llama.attention.head_count_kv", 1)
+    w.size("llama.context_length", 16)
+    w.size("llama.feed_forward_length", v.inner)
+    w.float("llama.rope.freq_base", 10000.0f32)
+    w.float("llama.attention.layer_norm_rms_epsilon", 0.00001f32)
+    if v.rope_scaling != "" { w.text("llama.rope.scaling.type", v.rope_scaling) }
+    if v.rope_dimensions != 0 { w.size("llama.rope.dimension_count", v.rope_dimensions) }
+    let embed = values_of(p, "embed.weight")
+    w.tensor("token_embd.weight", [32, 16], ggml_code(v.matrices), encoded(v.matrices, embed.data))
+    w.vector(v, "output_norm.weight", values_of(p, "decoder.out_norm.weight"))
+    if !v.tied { w.matrix(v, "output.weight", values_of(p, "head.weight"), 0) }
+    w.vector(v, "blk.0.attn_norm.weight", values_of(p, "decoder.0.attn_norm.weight"))
+    w.vector(v, "blk.0.ffn_norm.weight", values_of(p, "decoder.0.ff_norm.weight"))
+    w.matrix(v, "blk.0.attn_q.weight", values_of(p, "decoder.0.attn.query.weight"), 2)
+    w.matrix(v, "blk.0.attn_k.weight", values_of(p, "decoder.0.attn.key.weight"), 1)
+    if v.odd_type != 0 {
+        // Q5_1: blocks of 32 values in 24 bytes.
+        w.tensor("blk.0.attn_v.weight", [32, 16], v.odd_type, Vec.filled<u8>(16 * 24, 0))
+    } else {
+        w.matrix(v, "blk.0.attn_v.weight", values_of(p, "decoder.0.attn.value.weight"), 0)
+    }
+    w.matrix(v, "blk.0.attn_output.weight", values_of(p, "decoder.0.attn.out.weight"), 0)
+    w.matrix(v, "blk.0.ffn_gate.weight", values_of(p, "decoder.0.ff.gate.weight"), 0)
+    w.matrix(v, "blk.0.ffn_up.weight", values_of(p, "decoder.0.ff.up.weight"), 0)
+    w.matrix(v, "blk.0.ffn_down.weight", values_of(p, "decoder.0.ff.down.weight"), 0)
+    w.finish()
+}
+
+priv fn logits_of(model: torch.models.LanguageModel<torch.models.Decoder>, p: torch.Params) -> Vec<f32> fails { torch.ShapeError } {
+    let t = p.tape()
+    let ids: Vec<u64> = [3, 1, 4, 1, 5, 9, 2, 6]
+    let v = model.logits(mut t, ids, 1)?
+    t.value(v).data.clone()
+}
+
+/// The largest difference between `a` and `b`, as a share of the largest value of `a`.
+priv fn relative_error(a: [f32], b: [f32]) -> f32 {
+    if a.len() != b.len() { return std.f32.INFINITY }
+    let (worst, largest) = (0.0f32, 0.0f32)
+    for i in 0..a.len() {
+        worst = std.num.max(worst, std.f32.abs(a[i] - b[i]))
+        largest = std.num.max(largest, std.f32.abs(a[i]))
+    }
+    worst / largest
+}
+
+/// What `load_gguf` makes of the file at `path`: `loaded`, or the kind of error.
+priv fn outcome(path: str) -> str needs { std.sys.Fs } {
+    let _ = Pretrained.load_gguf(path) catch {
+        torch.io.CheckpointError.Malformed { .. } => return "malformed"
+        torch.io.CheckpointError.Missing { .. } => return "missing"
+        torch.io.CheckpointError.Unexpected { .. } => return "unexpected"
+        torch.io.CheckpointError.Different { .. } => return "different"
+        torch.io.CheckpointError.Unsupported { .. } => return "unsupported"
+        torch.io.CheckpointError.Unmarked { .. } => return "unmarked"
+        std.sys.IoError { .. } => return "io"
+    }
+    "loaded"
+}
+
+test "a llama GGUF file loads into the same parameters, with query and key rows put back in order" {
+    for tied in [false, true] {
+        let (p, model) = test_model(tied)?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("m.gguf", gguf_file(p, Variant { tied }))?
+            let m = Pretrained.load_gguf("m.gguf")?
+            assert m.params.len() == p.len()
+            for i in 0..p.len() {
+                let got = values_of(m.params, p.name(i))
+                assert got.shape == p.value(i).shape
+                assert got.data == p.value(i).data
+            }
+            assert m.config.kv_heads == .Some(1) && m.config.context == 16 && m.config.inner == .Some(64)
+            assert relative_error(logits_of(model, p)?, logits_of(m.model, m.params)?) < 0.000001f32
+        }
+    }
+}
+
+test "weights keep the file's types and give nearly the same logits" {
+    let (p, model) = test_model(false)?
+    let exact = logits_of(model, p)?
+    let kinds: [torch.Dtype; 4] = [.F16, .BF16, .Q8_0, .Q4_0]
+    // Against the original: what storing in each type loses.
+    let bounds: [f32; 4] = [0.002f32, 0.02f32, 0.03f32, 0.3f32]
+    for k in 0..4 {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("m.gguf", gguf_file(p, Variant { matrices: kinds[k] }))?
+            let m = Pretrained.load_gguf("m.gguf")?
+            let query = m.params.value(m.params.find("decoder.0.attn.query.weight") ?? 0)
+            assert query.dtype == kinds[k] && !query.transposed && query.shape == [32, 32]
+            let table = m.params.value(m.params.find("embed.weight") ?? 0)
+            assert table.dtype == kinds[k] && !table.transposed && table.shape == [16, 32]
+            let norm = m.params.value(m.params.find("decoder.0.attn_norm.weight") ?? 0)
+            assert norm.dtype == .F32
+            let stored = logits_of(m.model, m.params)?
+            assert relative_error(exact, stored) < bounds[k]
+            // Against the same weights decoded: what computing with them stored loses. Half
+            // types lose nothing; 8 and 4 bits lose the same, about 1.5% here, from rounding
+            // the activations to 8 bits as llama.cpp does.
+            let decoded = m.params.clone()
+            for i in 0..decoded.len() {
+                let plain = decoded.value(i).to_f32()
+                decoded.set(i, move plain)?
+            }
+            assert relative_error(logits_of(m.model, decoded)?, stored) < 0.03f32
+        }
+    }
+}
+
+test "truncated GGUF files are refused without trapping" {
+    let (p, _model) = test_model(false)?
+    let whole = gguf_file(p, Variant { matrices: .Q8_0 })
+    provide { std.sys.MemFs } {
+        let n: u64 = 0
+        while n < whole.len() {
+            std.sys.Fs.write("cut.gguf", whole.slice(0, n))?
+            assert outcome("cut.gguf") == "malformed"
+            n += if n < 256 { 1 } else { 61 }
+        }
+        std.sys.Fs.write("cut.gguf", whole.slice(0, whole.len() - 1))?
+        assert outcome("cut.gguf") == "malformed"
+        std.sys.Fs.write("whole.gguf", whole)?
+        assert outcome("whole.gguf") == "loaded"
+    }
+}
+
+/// `bytes` with the little-endian `value` of `size` bytes written at `at`.
+priv fn patched(bytes: [u8], at: u64, size: u64, value: u64) -> Vec<u8> {
+    let out = bytes.to_vec()
+    for i in 0..size { out[at + i] = ((value >> (8 * i)) & 255).to_u8() }
+    out
+}
+
+test "files with bad headers are refused" {
+    let (p, _model) = test_model(false)?
+    let good = gguf_file(p, Variant {})
+    provide { std.sys.MemFs } {
+        let bad: Vec<Vec<u8>> = [
+            patched(good, 0, 1, 88)
+            patched(good, 4, 4, 1)
+            patched(good, 4, 4, 99)
+            patched(good, 8, 8, std.u64.MAX)
+            patched(good, 16, 8, std.u64.MAX)
+            // The first key's length runs past the end of the file.
+            patched(good, 24, 8, 1u64 << 40)
+            // The first key's value type is unknown.
+            patched(good, 24 + 8 + "general.architecture".len(), 4, 77)
+        ]
+        for b in bad {
+            std.sys.Fs.write("bad.gguf", b)?
+            assert outcome("bad.gguf") == "malformed"
+        }
+        std.sys.Fs.write("empty.gguf", [])?
+        assert outcome("empty.gguf") == "malformed"
+        // A tensor type that ggml doesn't have.
+        std.sys.Fs.write("odd.gguf", gguf_file(p, Variant { odd_type: 99 }))?
+        assert outcome("odd.gguf") == "malformed"
+    }
+}
+
+test "files this library can't run say why" {
+    let (p, _model) = test_model(false)?
+    let cases: Vec<(Variant, str)> = [
+        (Variant { arch: "gpt2" }, "unsupported")
+        (Variant { odd_type: 7 }, "unsupported")
+        (Variant { rope_scaling: "linear" }, "unsupported")
+        (Variant { rope_dimensions: 8 }, "unsupported")
+        (Variant { skip: "blk.0.ffn_up.weight" }, "missing")
+        (Variant { skip: "output_norm.weight" }, "missing")
+        (Variant { inner: 48 }, "different")
+        (Variant { rope_scaling: "none", rope_dimensions: 16 }, "loaded")
+    ]
+    provide { std.sys.MemFs } {
+        for c in cases {
+            std.sys.Fs.write("m.gguf", gguf_file(p, c.0))?
+            assert outcome("m.gguf") == c.1
+        }
+    }
+}
+
+priv fn bytes_of(texts: [str]) -> Vec<Vec<u8>> { [std.bytes.of_str(t) for t in texts] }
+
+priv fn vocab_file(tokens: [Vec<u8>]) -> Vec<u8> {
+    let w = Writer.new()
+    w.text("general.architecture", "llama")
+    w.text("tokenizer.ggml.model", "gpt2")
+    w.text("tokenizer.ggml.pre", "smollm")
+    if !tokens.is_empty() { w.strings("tokenizer.ggml.tokens", tokens) }
+    w.strings("tokenizer.ggml.merges", bytes_of(["a b", "ab c"]))
+    w.size("tokenizer.ggml.bos_token_id", 1)
+    w.finish()
+}
+
+test "the tokenizer in a GGUF file is read, and bad token text is refused" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("v.gguf", vocab_file(bytes_of(["<|endoftext|>", "a", "b", "c", "ab", "abc", "é"])))?
+        let v = GgufVocab.load("v.gguf")?
+        assert v.model == "gpt2" && v.pre == "smollm"
+        assert v.tokens.len() == 7 && v.tokens[4] == "ab" && v.tokens[6] == "é"
+        assert v.merges == ["a b", "ab c"]
+        assert v.bos == .Some(1) && v.eos == .None
+        let broken: Vec<Vec<u8>> = [std.bytes.of_str("a"), [0xC3u8]]
+        std.sys.Fs.write("v.gguf", vocab_file(broken))?
+        let invalid: Option<GgufVocab> = try GgufVocab.load("v.gguf")
+        assert invalid.is_none()
+        std.sys.Fs.write("v.gguf", vocab_file([]))?
+        let none: Option<GgufVocab> = try GgufVocab.load("v.gguf")
+        assert none.is_none()
+    }
+}

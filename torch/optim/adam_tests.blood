@@ -1,0 +1,165 @@
+namespace torch.optim
+
+/// Whether no two elements differ by more than `tol`.
+priv fn all_close(got: [f32], want: [f32], tol: f32) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        // Written so that NaN counts as a difference.
+        if !((got[i] - want[i]).abs() <= tol) { return false }
+    }
+    true
+}
+
+/// Whether `got` is `want` up to `rtol`, with NaN and infinities in the same places.
+priv fn same(got: [f32], want: [f32], rtol: f32) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if got[i] == want[i] || (got[i].is_nan() && want[i].is_nan()) { continue }
+        if !((got[i] - want[i]).abs() <= rtol * want[i].abs()) { return false }
+    }
+    true
+}
+
+test "clip_grad_norm_ returns and leaves what PyTorch's does" {
+    for c in clip_cases() {
+        let grads = c.grads.clone()
+        let norm = clip_grad_norm_(mut grads, c.max_norm, ClipOptions { norm_type: c.norm_type })?
+        let wrong: Vec<str> = []
+        if !same([norm], [c.norm], 0.000001f32) { wrong.push("${c.name}: norm $norm, want ${c.norm}") }
+        for k in 0..grads.len() {
+            if !same(grads[k], c.clipped[k], 0.000001f32) { wrong.push("${c.name}: ${grads[k]}, want ${c.clipped[k]}") }
+        }
+        assert wrong == []
+    }
+}
+
+test "clip_grad_norm_ can refuse a norm that isn't finite, and then changes nothing" {
+    let bad: Vec<Vec<f32>> = [[3.0f32, std.f32.INFINITY], [1.0f32]]
+    let result = try clip_grad_norm_(mut bad, 1.0f32, ClipOptions { error_if_nonfinite: true })
+    assert result == .Err(NonFiniteNorm { norm: std.f32.INFINITY })
+    assert bad == [[3.0f32, std.f32.INFINITY], [1.0f32]]
+    let none: Vec<Vec<f32>> = []
+    assert clip_grad_norm_(mut none, 1.0f32, ClipOptions { error_if_nonfinite: true })? == 0.0f32
+}
+
+test "a parameter without a gradient stays as it is, and its next step counts from its own last one" {
+    let p = torch.Params.new()
+    let _ = p.add("always", torch.Tensor.full([1], 1.0f32))
+    let _ = p.add("sometimes", torch.Tensor.full([1], 1.0f32))
+    let opt = Adam.new(p, AdamOptions { lr: 0.1f32 })
+    opt.step(mut p, [[2.0f32], [2.0f32]])
+    let after = p.value(1).data[0]
+    opt.step(mut p, [[2.0f32], []])
+    opt.step(mut p, [[2.0f32], []])
+    assert p.value(1).data[0] == after && p.value(0).data[0] < after
+    // Alone, it would be at its second step now.
+    let q = torch.Params.new()
+    let _ = q.add("sometimes", torch.Tensor.full([1], 1.0f32))
+    let alone = Adam.new(q, AdamOptions { lr: 0.1f32 })
+    alone.step(mut q, [[2.0f32]])
+    alone.step(mut q, [[-1.0f32]])
+    opt.step(mut p, [[2.0f32], [-1.0f32]])
+    assert p.value(1).data == q.value(0).data
+    assert opt.steps() == 4
+}
+
+test "adam moves by the learning rate first, and clipping keeps the direction" {
+    let p = torch.Params.new()
+    let v = p.add("v", torch.Tensor.from_vec([2], [1.0f32, 1.0f32])?)
+    let opt = Adam.new(p, AdamOptions { lr: 0.1f32 })
+    let t = p.tape()
+    let w = t.leaf(torch.Tensor.from_vec([2], [3.0f32, -4.0f32])?)
+    let scaled = t.mul(v, w)?
+    let loss = t.sum(scaled)
+    t.backward(loss)?
+    let grads = torch.Tape.into_param_grads(move t)
+    assert clip_grad_norm_(mut grads, 1.0f32, ClipOptions {})? == 5.0f32
+    assert all_close(grads[0], [0.6f32, -0.8f32], 0.00001f32)
+    opt.step(mut p, grads)
+    assert all_close(p.value(0).data, [0.9f32, 1.1f32], 0.0001f32)
+}
+
+/// Whether every element is within `atol` of `want`, with NaN and infinities in the same places.
+priv fn close_to(got: [f32], want: [f32], atol: f32) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if got[i] == want[i] || (got[i].is_nan() && want[i].is_nan()) { continue }
+        if !((got[i] - want[i]).abs() <= atol) { return false }
+    }
+    true
+}
+
+test "adam takes the steps that PyTorch takes, whatever its options" {
+    for c in adam_cases() {
+        let p = torch.Params.new()
+        for k in 0..2 { let _ = p.add("p$k", torch.Tensor.from_vec([c.start[k].len()], c.start[k].clone())?) }
+        let opt = Adam.new(p, c.options)
+        let wrong: Vec<str> = []
+        for s in 0..c.grads.len() {
+            opt.step(mut p, c.grads[s])
+            for k in 0..2 {
+                if !close_to(p.value(k).data, c.after[s][k], 0.0000005f32) { wrong.push("${c.name}, step $s: ${p.value(k).data}, want ${c.after[s][k]}") }
+            }
+        }
+        assert wrong == []
+    }
+}
+
+test "options that PyTorch refuses aren't valid" {
+    assert AdamOptions {}.is_valid()
+    assert AdamOptions { lr: 0.0f32, eps: 0.0f32, betas: (0.0, 0.0) }.is_valid()
+    let bad: Vec<AdamOptions> = [
+        AdamOptions { lr: -1.0f32 }, AdamOptions { lr: std.f32.NAN }, AdamOptions { eps: -1.0f32 }, AdamOptions { weight_decay: -1.0f32 }
+        AdamOptions { betas: (1.0, 0.9) }, AdamOptions { betas: (0.9, -0.1) }, AdamOptions { betas: (std.f64.NAN, 0.9) }
+    ]
+    for o in bad { assert !o.is_valid() }
+}
+
+/// `update` as it was, one value at a time: the reference for the 8-lane one.
+priv fn update_one_at_a_time(mut w: [f32], grad: [f32], mut mean: [f32], mut square: [f32], mut largest: [f32], o: AdamOptions, a: AdamStep) {
+    for i in 0..grad.len() {
+        let g = if o.maximize { -grad[i] } else { grad[i] }
+        if o.weight_decay != 0.0f32 { g += o.weight_decay * w[i] }
+        let m = a.keep1 * mean[i] + a.add1 * g
+        let s = a.keep2 * square[i] + a.add2 * g * g
+        mean[i] = m
+        square[i] = s
+        if o.amsgrad {
+            if !(s <= largest[i]) { largest[i] = s }
+            s = largest[i]
+        }
+        w[i] -= a.size * m / ((s * a.square_fix).sqrt() + o.eps)
+    }
+}
+
+/// Whether `a` and `b` hold the same bits, but any NaN matches any NaN.
+priv fn same_floats(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !(a[i].to_bits() == b[i].to_bits() || (a[i].is_nan() && b[i].is_nan())) { return false }
+    }
+    true
+}
+
+test "adam gives the same parameters 8 at a time with every option" {
+    let rng = std.rand.seeded(23)
+    for flags in 0..8u64 {
+        let o = AdamOptions { lr: 0.01f32, weight_decay: if flags & 1 == 1 { 0.1f32 } else { 0.0f32 }, amsgrad: flags & 2 == 2, maximize: flags & 4 == 4 }
+        let w = torch.Tensor.randn([19], 1.0f32, mut rng).data
+        let (mean, square, largest) = (Vec.filled<f32>(19, 0.0f32), Vec.filled<f32>(19, 0.0f32), Vec.filled<f32>(19, 0.0f32))
+        let (w1, mean1, square1, largest1) = (w.clone(), mean.clone(), square.clone(), largest.clone())
+        for step in 1..4u64 {
+            let grad = torch.Tensor.randn([19], 1.0f32, mut rng).data
+            // In a whole group of 8 and in the tail, on the second step.
+            if step == 2 {
+                grad[3] = std.f32.NAN
+                grad[17] = std.f32.INFINITY
+                grad[18] = -std.f32.INFINITY
+            }
+            let a = o.at_step(step)
+            update(mut w, grad, mut mean, mut square, mut largest, o, a)
+            update_one_at_a_time(mut w1, grad, mut mean1, mut square1, mut largest1, o, a)
+            assert same_floats(w, w1) && same_floats(mean, mean1) && same_floats(square, square1) && same_floats(largest, largest1)
+        }
+    }
+}

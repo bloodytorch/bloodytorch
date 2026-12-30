@@ -1,0 +1,8 @@
+.blood/
+*.o
+*.safetensors
+/char_lm
+
+# Blood's own Claude Code skill, copied from the installed toolchain (see CLAUDE.md).
+/.claude/skills/blood/
+/.claude/settings.local.json

@@ -1,0 +1,256 @@
+/// PyTorch's Transformer: its encoder and decoder layers, the stacks of them, and the whole model,
+/// which takes vectors and gives vectors. Embeddings, positions and an output layer are the
+/// caller's, as in PyTorch; `torch.models.Seq2Seq` has them.
+namespace torch.nn
+
+/// The optional arguments of PyTorch's `TransformerEncoderLayer` and `TransformerDecoderLayer`, with
+/// its defaults.
+@derive(Copy, Eq, Show)
+pub struct TransformerLayerOptions {
+    /// The inner width of the feed-forward part.
+    pub dim_feedforward: u64 = 2048
+    /// Chance of dropping attention weights and the output of each part, in training.
+    pub dropout: f32 = 0.1f32
+    pub activation: torch.Activation = .Relu
+    pub layer_norm_eps: f32 = 0.00001f32
+    /// Whether inputs and outputs are `[batch, time, d_model]` rather than `[time, batch, d_model]`.
+    pub batch_first: bool = false
+    /// Normalize the input of each part, rather than the sum after it.
+    pub norm_first: bool = false
+    /// Whether the linear layers and the norms have biases.
+    pub bias: bool = true
+}
+
+/// Whether the sizes fit together: `nhead` divides `d_model`, and `dropout` is from 0 to 1.
+pub fn TransformerLayerOptions.fits(o: TransformerLayerOptions, d_model: u64, nhead: u64) -> bool {
+    nhead > 0 && d_model > 0 && d_model % nhead == 0 && o.dim_feedforward > 0 && o.dropout >= 0.0f32 && o.dropout <= 1.0f32
+}
+
+/// The masks of one sequence, as PyTorch's `forward` arguments name them: `mask` for its queries
+/// and keys, and `key_padding_mask`, `[batch, time]` with `true` for padding.
+pub struct SequenceMasks {
+    pub mask: AttnMask = .None
+    pub key_padding_mask: Vec<bool> = []
+}
+
+/// The feed-forward part that both layers share: `linear2(dropout(activation(linear1(x))))`.
+@derive(Copy)
+priv struct FeedForwardPart { linear1: Linear, linear2: Linear, dropout: Dropout, activation: torch.Activation }
+
+priv fn new_feed_forward(mut p: torch.Params, name: str, d_model: u64, o: TransformerLayerOptions, mut rng: std.rand.Rng) -> FeedForwardPart {
+    let linear1 = Linear.new(mut p, "${name}.linear1", d_model, o.dim_feedforward, mut rng, o.bias)
+    let linear2 = Linear.new(mut p, "${name}.linear2", o.dim_feedforward, d_model, mut rng, o.bias)
+    FeedForwardPart { linear1, linear2, dropout: Dropout.new(o.dropout), activation: o.activation }
+}
+
+priv fn feed_forward(f: FeedForwardPart, mut t: torch.Tape, x: torch.Var) -> torch.Var fails { torch.ShapeError } {
+    let a = f.linear1.forward(mut t, x)?
+    let b = t.activate(a, f.activation)
+    let c = f.dropout.forward(mut t, b)?
+    f.linear2.forward(mut t, c)?
+}
+
+priv fn attention_options(o: TransformerLayerOptions) -> MultiheadAttentionOptions { MultiheadAttentionOptions { dropout: o.dropout, bias: o.bias, batch_first: o.batch_first } }
+
+priv fn layer_norm(mut p: torch.Params, name: str, d_model: u64, o: TransformerLayerOptions) -> LayerNorm { LayerNorm.new(mut p, name, [d_model], o.layer_norm_eps, true, o.bias) }
+
+/// Attention as the layers use it: without the weights, so a query that sees no key reads zeros.
+priv fn attend(a: MultiheadAttention, mut t: torch.Tape, x: torch.Var, source: torch.Var, masks: SequenceMasks) -> torch.Var fails { torch.ShapeError } {
+    let options = AttentionOptions { key_padding_mask: masks.key_padding_mask.clone(), need_weights: false, attn_mask: masks.mask.clone() }
+    let (out, _) = a.forward(mut t, x, source, source, options)?
+    out
+}
+
+/// The input of one part of a layer: normalized first with `norm_first`.
+priv fn part_input(norm: LayerNorm, norm_first: bool, mut t: torch.Tape, x: torch.Var) -> torch.Var fails { torch.ShapeError } { if norm_first { norm.forward(mut t, x)? } else { x } }
+
+/// `x + dropout(out)`, normalized after unless `norm_first`.
+priv fn part_output(norm: LayerNorm, norm_first: bool, dropout: Dropout, mut t: torch.Tape, x: torch.Var, out: torch.Var) -> torch.Var fails { torch.ShapeError } {
+    let kept = dropout.forward(mut t, out)?
+    let total = t.add(x, kept)?
+    if norm_first { total } else { norm.forward(mut t, total)? }
+}
+
+/// Self-attention, then the feed-forward part, each followed by a residual connection and
+/// normalization. Parameters are `self_attn`, `linear1`, `linear2`, `norm1` and `norm2`.
+pub struct TransformerEncoderLayer {
+    priv self_attn: MultiheadAttention
+    priv ff: FeedForwardPart
+    priv norm1: LayerNorm
+    priv norm2: LayerNorm
+    priv dropout1: Dropout
+    priv dropout2: Dropout
+    priv norm_first: bool
+}
+
+pub fn TransformerEncoderLayer.new(mut p: torch.Params, name: str, d_model: u64, nhead: u64, mut rng: std.rand.Rng, options: TransformerLayerOptions = TransformerLayerOptions {}) -> TransformerEncoderLayer requires options.fits(d_model, nhead) {
+    let self_attn = MultiheadAttention.new(mut p, "${name}.self_attn", d_model, nhead, mut rng, attention_options(options))
+    let ff = new_feed_forward(mut p, name, d_model, options, mut rng)
+    let norm1 = layer_norm(mut p, "${name}.norm1", d_model, options)
+    let norm2 = layer_norm(mut p, "${name}.norm2", d_model, options)
+    TransformerEncoderLayer { self_attn, ff, norm1, norm2, dropout1: Dropout.new(options.dropout), dropout2: Dropout.new(options.dropout), norm_first: options.norm_first }
+}
+
+/// Maps `src`, `[time, batch, d_model]` unless `batch_first`, or `[time, d_model]` unbatched, to the
+/// same shape.
+pub fn TransformerEncoderLayer.forward(l: TransformerEncoderLayer, mut t: torch.Tape, src: torch.Var, masks: SequenceMasks = SequenceMasks {}) -> torch.Var fails { torch.ShapeError } {
+    let x = part_input(l.norm1, l.norm_first, mut t, src)?
+    let attended = attend(l.self_attn, mut t, x, x, masks)?
+    let h = part_output(l.norm1, l.norm_first, l.dropout1, mut t, src, attended)?
+    let y = part_input(l.norm2, l.norm_first, mut t, h)?
+    let mapped = feed_forward(l.ff, mut t, y)?
+    part_output(l.norm2, l.norm_first, l.dropout2, mut t, h, mapped)?
+}
+
+/// Causal or masked self-attention, attention to the encoder's output, then the feed-forward part.
+/// Parameters are `self_attn`, `multihead_attn`, `linear1`, `linear2` and `norm1` to `norm3`.
+pub struct TransformerDecoderLayer {
+    priv self_attn: MultiheadAttention
+    priv multihead_attn: MultiheadAttention
+    priv ff: FeedForwardPart
+    priv norm1: LayerNorm
+    priv norm2: LayerNorm
+    priv norm3: LayerNorm
+    priv dropout1: Dropout
+    priv dropout2: Dropout
+    priv dropout3: Dropout
+    priv norm_first: bool
+}
+
+pub fn TransformerDecoderLayer.new(mut p: torch.Params, name: str, d_model: u64, nhead: u64, mut rng: std.rand.Rng, options: TransformerLayerOptions = TransformerLayerOptions {}) -> TransformerDecoderLayer requires options.fits(d_model, nhead) {
+    let self_attn = MultiheadAttention.new(mut p, "${name}.self_attn", d_model, nhead, mut rng, attention_options(options))
+    let multihead_attn = MultiheadAttention.new(mut p, "${name}.multihead_attn", d_model, nhead, mut rng, attention_options(options))
+    let ff = new_feed_forward(mut p, name, d_model, options, mut rng)
+    let norm1 = layer_norm(mut p, "${name}.norm1", d_model, options)
+    let norm2 = layer_norm(mut p, "${name}.norm2", d_model, options)
+    let norm3 = layer_norm(mut p, "${name}.norm3", d_model, options)
+    let d = Dropout.new(options.dropout)
+    TransformerDecoderLayer { self_attn, multihead_attn, ff, norm1, norm2, norm3, dropout1: d, dropout2: d, dropout3: d, norm_first: options.norm_first }
+}
+
+/// Maps `tgt` to the same shape while reading `memory`, the encoder's output, which has its own
+/// time. `tgt_masks.mask` is usually `Transformer.generate_square_subsequent_mask`.
+pub fn TransformerDecoderLayer.forward(l: TransformerDecoderLayer, mut t: torch.Tape, tgt: torch.Var, memory: torch.Var, tgt_masks: SequenceMasks = SequenceMasks {}, memory_masks: SequenceMasks = SequenceMasks {}) -> torch.Var fails { torch.ShapeError } {
+    let x = part_input(l.norm1, l.norm_first, mut t, tgt)?
+    let attended = attend(l.self_attn, mut t, x, x, tgt_masks)?
+    let a = part_output(l.norm1, l.norm_first, l.dropout1, mut t, tgt, attended)?
+    let y = part_input(l.norm2, l.norm_first, mut t, a)?
+    let read = attend(l.multihead_attn, mut t, y, memory, memory_masks)?
+    let b = part_output(l.norm2, l.norm_first, l.dropout2, mut t, a, read)?
+    let z = part_input(l.norm3, l.norm_first, mut t, b)?
+    let mapped = feed_forward(l.ff, mut t, z)?
+    part_output(l.norm3, l.norm_first, l.dropout3, mut t, b, mapped)?
+}
+
+/// Sets every parameter made since `from` that belongs to the layer named `copy` to the value of the
+/// same parameter of the layer named `first`, so that both start alike.
+priv fn copy_layer(mut p: torch.Params, from: u64, first: str, copy: str) {
+    if p.is_blank() { return }
+    for k in from..p.len() {
+        let name = p.name(k).to_owned()
+        if !name.starts_with(copy) { continue }
+        let original = "${first}${name[copy.len()..name.len()]}"
+        for j in from..p.len() {
+            if p.name(j) == original { set_values(mut p, k, p.value(j).data.clone()) }
+        }
+    }
+}
+
+/// Overwrites the values of the `f32` parameter `k`, which has as many.
+priv fn set_values(mut p: torch.Params, k: u64, values: [f32]) {
+    let to = p.data_mut(k)
+    for i in 0..values.len() { to[i] = values[i] }
+}
+
+/// `num_layers` encoder layers, named `layers.0` and on, then an optional final norm, `norm`.
+/// Every layer starts as a copy of the first, as PyTorch's copies of the layer it is given.
+pub struct TransformerEncoder { priv layers: Vec<TransformerEncoderLayer>, priv norm: Option<LayerNorm> }
+
+/// Takes the layers' own arguments, where PyTorch takes a layer to copy. `norm` adds a final
+/// `LayerNorm`, which PyTorch leaves to the caller.
+pub fn TransformerEncoder.new(mut p: torch.Params, name: str, d_model: u64, nhead: u64, num_layers: u64, mut rng: std.rand.Rng, options: TransformerLayerOptions = TransformerLayerOptions {}, norm: bool = false) -> TransformerEncoder requires options.fits(d_model, nhead) {
+    let from = p.len()
+    let layers: Vec<TransformerEncoderLayer> = []
+    for i in 0..num_layers { layers.push(TransformerEncoderLayer.new(mut p, "${name}.layers.$i", d_model, nhead, mut rng, options)) }
+    for i in 1..num_layers { copy_layer(mut p, from, "${name}.layers.0.", "${name}.layers.$i.") }
+    let final_norm: Option<LayerNorm> = if norm { .Some(layer_norm(mut p, "${name}.norm", d_model, options)) } else { .None }
+    TransformerEncoder { layers, norm: final_norm }
+}
+
+pub fn TransformerEncoder.forward(e: TransformerEncoder, mut t: torch.Tape, src: torch.Var, masks: SequenceMasks = SequenceMasks {}) -> torch.Var fails { torch.ShapeError } {
+    let h = src
+    for l in e.layers { h = l.forward(mut t, h, masks)? }
+    match e.norm {
+        .Some(n) => n.forward(mut t, h)?
+        .None => h
+    }
+}
+
+/// `num_layers` decoder layers, named `layers.0` and on, then an optional final norm, `norm`.
+pub struct TransformerDecoder { priv layers: Vec<TransformerDecoderLayer>, priv norm: Option<LayerNorm> }
+
+/// As `TransformerEncoder.new`.
+pub fn TransformerDecoder.new(mut p: torch.Params, name: str, d_model: u64, nhead: u64, num_layers: u64, mut rng: std.rand.Rng, options: TransformerLayerOptions = TransformerLayerOptions {}, norm: bool = false) -> TransformerDecoder requires options.fits(d_model, nhead) {
+    let from = p.len()
+    let layers: Vec<TransformerDecoderLayer> = []
+    for i in 0..num_layers { layers.push(TransformerDecoderLayer.new(mut p, "${name}.layers.$i", d_model, nhead, mut rng, options)) }
+    for i in 1..num_layers { copy_layer(mut p, from, "${name}.layers.0.", "${name}.layers.$i.") }
+    let final_norm: Option<LayerNorm> = if norm { .Some(layer_norm(mut p, "${name}.norm", d_model, options)) } else { .None }
+    TransformerDecoder { layers, norm: final_norm }
+}
+
+pub fn TransformerDecoder.forward(d: TransformerDecoder, mut t: torch.Tape, tgt: torch.Var, memory: torch.Var, tgt_masks: SequenceMasks = SequenceMasks {}, memory_masks: SequenceMasks = SequenceMasks {}) -> torch.Var fails { torch.ShapeError } {
+    let h = tgt
+    for l in d.layers { h = l.forward(mut t, h, memory, tgt_masks, memory_masks)? }
+    match d.norm {
+        .Some(n) => n.forward(mut t, h)?
+        .None => h
+    }
+}
+
+/// The optional arguments of PyTorch's `Transformer`, with its defaults.
+@derive(Copy, Eq, Show)
+pub struct TransformerOptions {
+    pub d_model: u64 = 512
+    pub nhead: u64 = 8
+    pub num_encoder_layers: u64 = 6
+    pub num_decoder_layers: u64 = 6
+    /// Everything the layers take.
+    pub layer: TransformerLayerOptions = TransformerLayerOptions {}
+}
+
+/// PyTorch's `Transformer`: an `encoder` and a `decoder`, each with its final norm. It takes source
+/// and target vectors and gives the decoder's output vectors.
+pub struct Transformer { priv encoder: TransformerEncoder, priv decoder: TransformerDecoder }
+
+/// Every parameter with more than one dimension starts Xavier uniform, as in PyTorch.
+pub fn Transformer.new(mut p: torch.Params, name: str, mut rng: std.rand.Rng, options: TransformerOptions = TransformerOptions {}) -> Transformer requires options.layer.fits(options.d_model, options.nhead) {
+    let from = p.len()
+    let o = options
+    let encoder = TransformerEncoder.new(mut p, "${name}.encoder", o.d_model, o.nhead, o.num_encoder_layers, mut rng, o.layer, true)
+    let decoder = TransformerDecoder.new(mut p, "${name}.decoder", o.d_model, o.nhead, o.num_decoder_layers, mut rng, o.layer, true)
+    if !p.is_blank() {
+        for k in from..p.len() {
+            let shape = p.value(k).shape.clone()
+            if shape.len() < 2 { continue }
+            // The fans of a matrix `[outputs, inputs]`.
+            let bound = xavier_bound(shape[1], shape[0])
+            set_values(mut p, k, [rng.range_f32(-bound, bound) for _i in 0..torch.numel(shape)])
+        }
+    }
+    Transformer { encoder, decoder }
+}
+
+/// The decoder's output for `tgt`, after the encoder read `src`. Both are `[time, batch, d_model]`
+/// unless `batch_first`, with their own time; `memory_masks` hide encoder positions from the decoder.
+pub fn Transformer.forward(m: Transformer, mut t: torch.Tape, src: torch.Var, tgt: torch.Var, src_masks: SequenceMasks = SequenceMasks {}, tgt_masks: SequenceMasks = SequenceMasks {}, memory_masks: SequenceMasks = SequenceMasks {}) -> torch.Var fails { torch.ShapeError } {
+    let memory = m.encoder.forward(mut t, src, src_masks)?
+    m.decoder.forward(mut t, tgt, memory, tgt_masks, memory_masks)?
+}
+
+/// `[size, size]` with minus infinity above the diagonal and 0 elsewhere, for `AttnMask.Add`: each
+/// position sees only itself and those before it.
+pub fn Transformer.generate_square_subsequent_mask(size: u64) -> torch.Tensor {
+    let data = [if i % size > i / size { -std.f32.INFINITY } else { 0.0f32 } for i in 0..size * size]
+    torch.Tensor { shape: [size, size], data }
+}

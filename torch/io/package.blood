@@ -1,0 +1,7 @@
+/// `torch.io`: checkpoints as `.safetensors`, and reading the weight files of other libraries.
+Package {
+    name: "torch.io"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [Dep { name: "torch", caps: [] }]
+}

@@ -1,0 +1,156 @@
+/// Elementwise activation functions.
+///
+/// To add one, give `Activation` a case, then fill in its arm in `apply`, `activation_slope`,
+/// `activate_all`, `add_activation_slope` and `from_name`. The last two of those can leave a new
+/// case to their scalar `_` arm until it has an 8-lane formula.
+namespace torch
+
+@derive(Copy, Eq, Show)
+pub enum Activation {
+    Identity
+    Relu
+    /// `x` above 0 and `slope * x` below.
+    LeakyRelu { slope: f32 }
+    /// `x` above 0 and `alpha * (exp(x) - 1)` below.
+    Elu { alpha: f32 }
+    /// `x` times the normal distribution function at `x`.
+    Gelu
+    /// The tanh approximation of `Gelu` that GPT-2 uses.
+    GeluTanh
+    /// `x * sigmoid(x)`, also called Swish.
+    Silu
+    /// `x * tanh(softplus(x))`.
+    Mish
+    /// `ln(1 + exp(x))`.
+    Softplus
+    /// `ln(1 + exp(x))` up to `threshold`, and `x` above it. `Softplus` is this with 20, above which
+    /// the two agree in `f32`.
+    SoftplusUpTo { threshold: f32 }
+    Tanh
+    Sigmoid
+}
+
+priv const SQRT_HALF: f32 = 0.70710678f32
+/// `1 / sqrt(2 * pi)`.
+priv const NORMAL_PEAK: f32 = 0.39894228f32
+/// `sqrt(2 / pi)`.
+priv const GELU_SCALE: f32 = 0.79788456f32
+priv const GELU_CUBIC: f32 = 0.044715f32
+
+@inline
+priv fn logistic(x: f32) -> f32 { 1.0f32 / (1.0f32 + std.f32.exp(-x)) }
+
+@inline
+priv fn softplus(x: f32) -> f32 { std.f32.max(x, 0.0f32) + std.f32.log1p(std.f32.exp(-x.abs())) }
+
+@inline
+priv fn normal_cdf(x: f32) -> f32 { 0.5f32 * std.f32.erfc(-x * SQRT_HALF) }
+
+pub fn Activation.apply(k: Activation, x: f32) -> f32 {
+    match k {
+        .Identity => x
+        // `<=` is false for NaN, which so stays NaN.
+        .Relu => if x <= 0.0f32 { 0.0f32 } else { x }
+        .LeakyRelu(slope) => if x > 0.0f32 { x } else { slope * x }
+        .Elu(alpha) => if x > 0.0f32 { x } else { alpha * std.f32.expm1(x) }
+        .Gelu => x * normal_cdf(x)
+        .GeluTanh => 0.5f32 * x * (1.0f32 + std.f32.tanh(GELU_SCALE * (x + GELU_CUBIC * x * x * x)))
+        .Silu => x * logistic(x)
+        .Mish => x * std.f32.tanh(softplus(x))
+        .Softplus => softplus(x)
+        .SoftplusUpTo(threshold) => if x > threshold { x } else { softplus(x) }
+        .Tanh => std.f32.tanh(x)
+        .Sigmoid => logistic(x)
+    }
+}
+
+/// The derivative at `x`, where `y` is `apply(x)`. At a kink it is the slope from the left. The
+/// slope of `Relu` at NaN is 1, as in PyTorch.
+priv fn activation_slope(k: Activation, x: f32, y: f32) -> f32 {
+    match k {
+        .Identity => 1.0f32
+        .Relu => if x <= 0.0f32 { 0.0f32 } else { 1.0f32 }
+        .LeakyRelu(slope) => if x > 0.0f32 { 1.0f32 } else { slope }
+        .Elu(alpha) => if x > 0.0f32 { 1.0f32 } else { y + alpha }
+        .Gelu => normal_cdf(x) + x * NORMAL_PEAK * std.f32.exp(-0.5f32 * x * x)
+        .GeluTanh => {
+            let th = std.f32.tanh(GELU_SCALE * (x + GELU_CUBIC * x * x * x))
+            0.5f32 * (1.0f32 + th) + 0.5f32 * x * (1.0f32 - th * th) * GELU_SCALE * (1.0f32 + 3.0f32 * GELU_CUBIC * x * x)
+        }
+        .Silu => {
+            let s = logistic(x)
+            s + y * (1.0f32 - s)
+        }
+        .Mish => {
+            let th = std.f32.tanh(softplus(x))
+            th + x * (1.0f32 - th * th) * logistic(x)
+        }
+        .Softplus => logistic(x)
+        .SoftplusUpTo(threshold) => if x > threshold { 1.0f32 } else { logistic(x) }
+        .Tanh => 1.0f32 - y * y
+        .Sigmoid => y * (1.0f32 - y)
+    }
+}
+
+/// `apply` on every value of `src`, 8 at a time where there is an 8-lane formula. Where there is,
+/// a result can differ from `apply` by the error of `exp8`, `tanh8` or `erfc8` (`lanes.blood`).
+priv fn activate_all(k: Activation, src: [f32]) -> Vec<f32> {
+    let out = Vec.filled<f32>(src.len(), 0.0f32)
+    match k {
+        .Identity => return src.to_vec()
+        // `<=` is false for NaN, which so stays NaN.
+        .Relu => map_lanes(src, mut out) { x => std.simd.f32x8.select(x <= splat8(0.0f32), splat8(0.0f32), x) }
+        .LeakyRelu(slope) => map_lanes(src, mut out) { x => std.simd.f32x8.select(x > splat8(0.0f32), x, splat8(slope) * x) }
+        .Gelu => map_lanes(src, mut out) { x => x * (splat8(0.5f32) * erfc8(-x * splat8(SQRT_HALF))) }
+        .GeluTanh => map_lanes(src, mut out) { x => splat8(0.5f32) * x * (splat8(1.0f32) + tanh8(splat8(GELU_SCALE) * (x + splat8(GELU_CUBIC) * x * x * x))) }
+        .Silu => map_lanes(src, mut out) { x => x * logistic8(x) }
+        .Tanh => map_lanes(src, mut out) { x => tanh8(x) }
+        .Sigmoid => map_lanes(src, mut out) { x => logistic8(x) }
+        // These need `expm1` or `log1p` to stay accurate near 0.
+        _ => for i in 0..src.len() { out[i] = k.apply(src[i]) }
+    }
+    out
+}
+
+/// `dx[i] += g[i] * activation_slope(k, x[i], y[i])`, 8 at a time where `activate_all` is.
+priv fn add_activation_slope(k: Activation, x: [f32], y: [f32], g: [f32], mut dx: [f32]) requires x.len() == dx.len() && y.len() == dx.len() && g.len() == dx.len() {
+    match k {
+        .Identity => axpy(1.0f32, g, mut dx)
+        .Relu => add_slope_lanes(x, y, g, mut dx) { a, _y => std.simd.f32x8.select(a <= splat8(0.0f32), splat8(0.0f32), splat8(1.0f32)) }
+        .LeakyRelu(slope) => add_slope_lanes(x, y, g, mut dx) { a, _y => std.simd.f32x8.select(a > splat8(0.0f32), splat8(1.0f32), splat8(slope)) }
+        .Gelu => add_slope_lanes(x, y, g, mut dx) { a, _y =>
+            let cdf = splat8(0.5f32) * erfc8(-a * splat8(SQRT_HALF))
+            cdf + a * splat8(NORMAL_PEAK) * exp8(splat8(-0.5f32) * a * a)
+        }
+        .GeluTanh => add_slope_lanes(x, y, g, mut dx) { a, _y =>
+            let th = tanh8(splat8(GELU_SCALE) * (a + splat8(GELU_CUBIC) * a * a * a))
+            let half = splat8(0.5f32)
+            let one = splat8(1.0f32)
+            half * (one + th) + half * a * (one - th * th) * splat8(GELU_SCALE) * (one + splat8(3.0f32 * GELU_CUBIC) * a * a)
+        }
+        .Silu => add_slope_lanes(x, y, g, mut dx) { a, b =>
+            let s = logistic8(a)
+            s + b * (splat8(1.0f32) - s)
+        }
+        .Tanh => add_slope_lanes(x, y, g, mut dx) { _a, b => splat8(1.0f32) - b * b }
+        .Sigmoid => add_slope_lanes(x, y, g, mut dx) { _a, b => b * (splat8(1.0f32) - b) }
+        _ => for i in 0..dx.len() { dx[i] += g[i] * activation_slope(k, x[i], y[i]) }
+    }
+}
+
+/// The activation called `name`, such as `gelu` or `leaky_relu`, with PyTorch's default slope
+/// (0.01) or alpha (1).
+pub fn Activation.from_name(name: str) -> Option<Activation> {
+    if name == "identity" { return .Some(.Identity) }
+    if name == "relu" { return .Some(.Relu) }
+    if name == "leaky_relu" { return .Some(.LeakyRelu(0.01f32)) }
+    if name == "elu" { return .Some(.Elu(1.0f32)) }
+    if name == "gelu" { return .Some(.Gelu) }
+    if name == "gelu_tanh" { return .Some(.GeluTanh) }
+    if name == "silu" { return .Some(.Silu) }
+    if name == "mish" { return .Some(.Mish) }
+    if name == "softplus" { return .Some(.Softplus) }
+    if name == "tanh" { return .Some(.Tanh) }
+    if name == "sigmoid" { return .Some(.Sigmoid) }
+    .None
+}

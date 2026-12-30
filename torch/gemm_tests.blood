@@ -1,0 +1,108 @@
+namespace torch
+
+/// `a * b` for row-major `a` and `b`, through `gemm_add`.
+priv fn gemm(m: u64, k: u64, n: u64, a: [f32], b: [f32]) -> Vec<f32> {
+    let c = Vec.filled<f32>(m * n, 0.0f32)
+    gemm_add(m, n, k, a, Strided { rows: k, cols: 1 }, b, Strided { rows: n, cols: 1 }, mut c, mut gemm_scratch())
+    c
+}
+
+/// A different order of additions rounds differently, by more as `k` grows.
+priv fn depth_tolerance(k: u64) -> f32 { 0.00001f32 + 0.000002f32 * k.to_f32() }
+
+/// Checks `gemm` against the reference on random `m x k` by `k x n`.
+priv fn gemm_matches(m: u64, k: u64, n: u64, mut rng: std.rand.Rng) -> bool {
+    let a = Tensor.randn([m, k], 1.0f32, mut rng).data
+    let b = Tensor.randn([k, n], 1.0f32, mut rng).data
+    all_close(gemm(m, k, n, a, b), ref_matmul(m, k, n, a, b), depth_tolerance(k))
+}
+
+test "the blocked product matches the reference at every edge" {
+    let rng = std.rand.seeded(11)
+    for m in 1u64..14 {
+        for n in 1u64..34 {
+            for k in [1u64, 2, 17] { assert gemm_matches(m, k, n, mut rng) }
+        }
+    }
+}
+
+test "the blocked product matches the reference around each block size" {
+    let rng = std.rand.seeded(12)
+    // One tile, with depths of 1, 2, 7 and a whole block.
+    for k in [1u64, 2, 7, KC] { assert gemm_matches(MR, k, NR, mut rng) }
+    for d in [0u64, 1, 2] {
+        assert gemm_matches(MC - 1 + d, 9, 21, mut rng)
+        assert gemm_matches(7, KC - 1 + d, 19, mut rng)
+        assert gemm_matches(3, 5, NC - 1 + d, mut rng)
+    }
+    assert gemm_matches(2 * MC + 5, 2 * KC + 3, 50, mut rng)
+}
+
+test "a product over no depth leaves its output unchanged" {
+    let c = Vec.filled<f32>(6, 1.5f32)
+    gemm_add(2, 3, 0, [], Strided { rows: 0, cols: 1 }, [], Strided { rows: 3, cols: 1 }, mut c, mut gemm_scratch())
+    assert c == Vec.filled<f32>(6, 1.5f32)
+}
+
+test "swapped strides read the transposes" {
+    let rng = std.rand.seeded(13)
+    let (m, k, n): (u64, u64, u64) = (19, 23, 37)
+    // `at` is `k x m` and `bt` is `n x k`, so their transposes are `a` and `b`.
+    let at = Tensor.randn([k, m], 1.0f32, mut rng).data
+    let bt = Tensor.randn([n, k], 1.0f32, mut rng).data
+    let c = Vec.filled<f32>(m * n, 0.0f32)
+    gemm_add(m, n, k, at, Strided { rows: 1, cols: m }, bt, Strided { rows: 1, cols: k }, mut c, mut gemm_scratch())
+    assert all_close(c, ref_matmul(m, k, n, flip(k, m, at), flip(n, k, bt)), depth_tolerance(k))
+}
+
+test "a zero times NaN or infinity is NaN, as in the reference" {
+    let (m, k, n): (u64, u64, u64) = (7, 3, 17)
+    let a = Vec.filled<f32>(m * k, 0.0f32)
+    let b = Vec.filled<f32>(k * n, 1.0f32)
+    b[4] = std.f32.NAN
+    b[5] = std.f32.INFINITY
+    let c = gemm(m, k, n, a, b)
+    for i in 0..m {
+        assert c[i * n + 4].is_nan() && c[i * n + 5].is_nan() && c[i * n] == 0.0f32
+    }
+}
+
+test "matmul and its gradients agree on both sides of the small-product threshold" {
+    let rng = std.rand.seeded(14)
+    for s in [(31u64, 32u64, 32u64), (32u64, 32u64, 32u64), (40u64, 70u64, 50u64)] {
+        let (m, k, n) = s
+        let a = Tensor.randn([m, k], 1.0f32, mut rng).data
+        let b = Tensor.randn([k, n], 1.0f32, mut rng).data
+        let g = Tensor.randn([m, n], 1.0f32, mut rng).data
+        let c = Vec.filled<f32>(m * n, 0.0f32)
+        matmul_add(m, k, n, a, b, mut c, mut gemm_scratch())
+        assert all_close(c, ref_matmul(m, k, n, a, b), depth_tolerance(k))
+        let da = Vec.filled<f32>(m * k, 0.0f32)
+        matmul_grad_left(m, k, n, g, b, mut da, mut gemm_scratch())
+        assert all_close(da, ref_matmul(m, n, k, g, flip(k, n, b)), depth_tolerance(n))
+        let db = Vec.filled<f32>(k * n, 0.0f32)
+        matmul_grad_right(m, k, n, a, g, mut db, mut gemm_scratch())
+        assert all_close(db, ref_matmul(k, m, n, flip(m, k, a), g), depth_tolerance(m))
+    }
+}
+
+test "a batched product reuses one scratch and matches the reference for every matrix" {
+    let rng = std.rand.seeded(15)
+    let scratch = gemm_scratch()
+    // Attention's shape, a small one, then one past a depth block, all through one scratch.
+    for s in [(64u64, 32u64, 64u64), (7u64, 9u64, 17u64), (64u64, 32u64, 64u64), (130u64, 300u64, 40u64), (64u64, 32u64, 64u64)] {
+        let (m, k, n) = s
+        let a = Tensor.randn([m, k], 1.0f32, mut rng).data
+        let b = Tensor.randn([k, n], 1.0f32, mut rng).data
+        let g = Tensor.randn([m, n], 1.0f32, mut rng).data
+        let c = Vec.filled<f32>(m * n, 0.0f32)
+        matmul_add(m, k, n, a, b, mut c, mut scratch)
+        assert all_close(c, ref_matmul(m, k, n, a, b), depth_tolerance(k))
+        let da = Vec.filled<f32>(m * k, 0.0f32)
+        matmul_grad_left(m, k, n, g, b, mut da, mut scratch)
+        assert all_close(da, ref_matmul(m, n, k, g, flip(k, n, b)), depth_tolerance(n))
+        let db = Vec.filled<f32>(k * n, 0.0f32)
+        matmul_grad_right(m, k, n, a, g, mut db, mut scratch)
+        assert all_close(db, ref_matmul(k, m, n, flip(m, k, a), g), depth_tolerance(m))
+    }
+}

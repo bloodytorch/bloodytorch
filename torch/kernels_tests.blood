@@ -1,0 +1,78 @@
+namespace torch
+
+/// Plain triple-loop `a * b`.
+priv fn ref_matmul(m: u64, k: u64, n: u64, a: [f32], b: [f32]) -> Vec<f32> {
+    let c = Vec.filled<f32>(m * n, 0.0f32)
+    for i in 0..m {
+        for j in 0..n {
+            for p in 0..k { c[i * n + j] += a[i * k + p] * b[p * n + j] }
+        }
+    }
+    c
+}
+
+/// The transpose of the `rows x cols` matrix `x`.
+priv fn flip(rows: u64, cols: u64, x: [f32]) -> Vec<f32> { [x[i % rows * cols + i / rows] for i in 0..rows * cols] }
+
+priv fn all_close(got: [f32], want: [f32], tol: f32) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        // Written so that NaN counts as a difference.
+        if !((got[i] - want[i]).abs() <= tol) { return false }
+    }
+    true
+}
+
+test "matmul kernels match the scalar reference across sizes" {
+    let rng = std.rand.seeded(3)
+    let sizes: Vec<(u64, u64, u64)> = [(1, 1, 1), (2, 3, 7), (3, 2, 8), (4, 5, 9), (5, 9, 17), (3, 16, 24)]
+    for s in sizes {
+        let (m, k, n) = s
+        let a = Tensor.randn([m, k], 1.0f32, mut rng).data
+        let b = Tensor.randn([k, n], 1.0f32, mut rng).data
+        let g = Tensor.randn([m, n], 1.0f32, mut rng).data
+        let c = Vec.filled<f32>(m * n, 0.0f32)
+        matmul_add(m, k, n, a, b, mut c, mut gemm_scratch())
+        assert all_close(c, ref_matmul(m, k, n, a, b), 0.0001f32)
+        let da = Vec.filled<f32>(m * k, 0.0f32)
+        matmul_grad_left(m, k, n, g, b, mut da, mut gemm_scratch())
+        assert all_close(da, ref_matmul(m, n, k, g, flip(k, n, b)), 0.0001f32)
+        let db = Vec.filled<f32>(k * n, 0.0f32)
+        matmul_grad_right(m, k, n, a, g, mut db, mut gemm_scratch())
+        assert all_close(db, ref_matmul(k, m, n, flip(m, k, a), g), 0.0001f32)
+    }
+}
+
+test "matmul matches blas.Ref" {
+    provide { blas.Ref } {
+        let rng = std.rand.seeded(4)
+        let (m, k, n): (u64, u64, u64) = (6, 11, 19)
+        let a = Tensor.randn([m, k], 1.0f32, mut rng)
+        let b = Tensor.randn([k, n], 1.0f32, mut rng)
+        let want = Vec.filled<f32>(m * n, 0.0f32)
+        blas.Blas.sgemm(.NoTrans, .NoTrans, m, n, k, 1.0f32, a.data, k, b.data, n, 0.0f32, mut want, n)?
+        let t = Tape.new()
+        let va = t.leaf(move a)
+        let vb = t.leaf(move b)
+        let c = t.matmul(va, vb)?
+        assert all_close(t.value(c).data, want, 0.0001f32)
+    }
+}
+
+test "products of one row skip packing whatever their size, and match the scalar reference" {
+    assert is_small(1, 4096, 4096) && !is_small(2, 4096, 4096)
+    let rng = std.rand.seeded(5)
+    let (k, n) = (257u64, 190u64)
+    let a = Tensor.randn([k], 1.0f32, mut rng).data
+    let b = Tensor.randn([k * n], 1.0f32, mut rng).data
+    let g = Tensor.randn([n], 1.0f32, mut rng).data
+    let c = Vec.filled<f32>(n, 0.0f32)
+    matmul_add(1, k, n, a, b, mut c, mut gemm_scratch())
+    assert all_close(c, ref_matmul(1, k, n, a, b), 0.0001f32)
+    let da = Vec.filled<f32>(k, 0.0f32)
+    matmul_grad_left(1, k, n, g, b, mut da, mut gemm_scratch())
+    assert all_close(da, ref_matmul(1, n, k, g, flip(k, n, b)), 0.0001f32)
+    let db = Vec.filled<f32>(k * n, 0.0f32)
+    matmul_grad_right(1, k, n, a, g, mut db, mut gemm_scratch())
+    assert all_close(db, ref_matmul(k, 1, n, a, g), 0.0001f32)
+}

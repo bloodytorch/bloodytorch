@@ -1,0 +1,131 @@
+/// The layers that models are built from.
+namespace torch.nn
+
+/// `x * transpose(weight) + bias` over the last dimension. The weight is `[outputs, inputs]`.
+@derive(Copy)
+pub struct Linear { pub weight: torch.Var, pub bias: Option<torch.Var> }
+
+/// The weight and the bias start uniform within `1 / sqrt(inputs)` of 0. Without inputs the output is
+/// the bias, which starts at 0.
+pub fn Linear.new(mut p: torch.Params, name: str, inputs: u64, outputs: u64, mut rng: std.rand.Rng, bias: bool = true) -> Linear {
+    let bound = if inputs == 0 { 0.0f32 } else { 1.0f32 / inputs.to_f32().sqrt() }
+    let weight = p.add_uniform("${name}.weight", [outputs, inputs], bound, mut rng)
+    p.mark_linear(weight)
+    Linear { weight, bias: if bias { .Some(p.add_uniform("${name}.bias", [outputs], bound, mut rng)) } else { .None } }
+}
+
+pub fn Linear.forward(l: Linear, mut t: torch.Tape, x: torch.Var) -> torch.Var fails { torch.ShapeError } {
+    let y = t.matmul_transposed(x, l.weight)?
+    match l.bias {
+        .Some(b) => t.add(y, b)?
+        .None => y
+    }
+}
+
+/// A learned vector for each of `count` ids.
+@derive(Copy)
+pub struct Embedding {
+    /// `[count, width]`.
+    pub weight: torch.Var
+    /// The id whose row gets no gradient, if any.
+    pub padding_idx: Option<u64>
+}
+
+priv fn is_below(id: Option<u64>, count: u64) -> bool {
+    match id {
+        .Some(i) => i < count
+        .None => true
+    }
+}
+
+/// The vectors start normally distributed, with deviation 1. That of `padding_idx`, which must be one
+/// of the ids, starts at 0 and gets no gradient, so training leaves it alone unless the optimizer has
+/// weight decay.
+pub fn Embedding.new(mut p: torch.Params, name: str, count: u64, width: u64, mut rng: std.rand.Rng, padding_idx: Option<u64> = .None) -> Embedding requires is_below(padding_idx, count) {
+    let table = p.add_random("${name}.weight", [count, width], 1.0f32, mut rng)
+    if padding_idx is .Some(id) && !p.is_blank() {
+        let values = p.data_mut(table.id)
+        for i in id * width..(id + 1) * width { values[i] = 0.0f32 }
+    }
+    Embedding { weight: table, padding_idx }
+}
+
+/// The vectors for `ids`, in one more dimension than `shape`, the shape of the ids: `[ids.len()]`
+/// unless given.
+pub fn Embedding.forward(e: Embedding, mut t: torch.Tape, ids: [u64], shape: Option<Vec<u64>> = .None) -> torch.Var fails { torch.ShapeError } {
+    let rows = look_up(e, mut t, ids)?
+    let .Some(dims) = shape else { return rows }
+    if torch.numel(dims) != ids.len() { fail torch.ShapeError.Mismatch { op: "embedding", left: dims.clone(), right: [ids.len()] } }
+    let sizes: Vec<i64> = [d.to_i64() for d in dims]
+    sizes.push(t.shape(e.weight)[1].to_i64())
+    t.reshape(rows, sizes)?
+}
+
+priv fn look_up(e: Embedding, mut t: torch.Tape, ids: [u64]) -> torch.Var fails { torch.ShapeError } { t.embedding(e.weight, ids, e.padding_idx)? }
+
+
+/// Layer normalization over the last dimensions.
+pub struct LayerNorm { priv shape: Vec<u64>, priv gain: Option<torch.Var>, priv bias: Option<torch.Var>, priv eps: f32 }
+
+/// Normalizes over as many of the last dimensions as `shape` has, which must have those sizes. The
+/// gain starts at 1 and the bias at 0. Without `elementwise_affine` there is neither; without `bias`,
+/// only the gain.
+pub fn LayerNorm.new(mut p: torch.Params, name: str, shape: [u64], eps: f32 = 0.00001f32, elementwise_affine: bool = true, bias: bool = true) -> LayerNorm requires shape.len() > 0 {
+    let gain: Option<torch.Var> = if elementwise_affine { .Some(p.add_full("${name}.weight", shape, 1.0f32)) } else { .None }
+    let offset: Option<torch.Var> = if elementwise_affine && bias { .Some(p.add_full("${name}.bias", shape, 0.0f32)) } else { .None }
+    LayerNorm { shape: shape.to_vec(), gain, bias: offset, eps }
+}
+
+/// The parameter, or a constant in place of one that the layer doesn't have.
+priv fn or_full(v: Option<torch.Var>, mut t: torch.Tape, shape: [u64], value: f32) -> torch.Var { v ?? t.leaf(torch.Tensor.full(shape, value)) }
+
+pub fn LayerNorm.forward(l: LayerNorm, mut t: torch.Tape, x: torch.Var) -> torch.Var fails { torch.ShapeError } {
+    let gain = or_full(l.gain, mut t, l.shape, 1.0f32)
+    let bias = or_full(l.bias, mut t, l.shape, 0.0f32)
+    t.layer_norm(x, gain, bias, l.eps)?
+}
+
+/// Root-mean-square normalization over the last dimensions, as in Llama.
+pub struct RMSNorm { priv shape: Vec<u64>, priv gain: Option<torch.Var>, priv eps: f32 }
+
+/// Normalizes over as many of the last dimensions as `shape` has, which must have those sizes. The
+/// gain starts at 1; without `elementwise_affine` there is none.
+pub fn RMSNorm.new(mut p: torch.Params, name: str, shape: [u64], eps: f32 = 0.00000011920929f32, elementwise_affine: bool = true) -> RMSNorm requires shape.len() > 0 {
+    let gain: Option<torch.Var> = if elementwise_affine { .Some(p.add_full("${name}.weight", shape, 1.0f32)) } else { .None }
+    RMSNorm { shape: shape.to_vec(), gain, eps }
+}
+
+pub fn RMSNorm.forward(l: RMSNorm, mut t: torch.Tape, x: torch.Var) -> torch.Var fails { torch.ShapeError } {
+    let gain = or_full(l.gain, mut t, l.shape, 1.0f32)
+    t.rms_norm(x, gain, l.eps)?
+}
+
+/// Zeroes random elements during training, and does nothing on other tapes.
+@derive(Copy)
+pub struct Dropout { priv rate: f32 }
+
+/// `rate` is the chance of dropping an element, from 0 to 1.
+pub fn Dropout.new(rate: f32 = 0.5f32) -> Dropout requires rate >= 0.0f32 && rate <= 1.0f32 { Dropout { rate } }
+
+pub fn Dropout.forward(d: Dropout, mut t: torch.Tape, x: torch.Var) -> torch.Var fails { torch.ShapeError } { t.dropout(x, d.rate)? }
+
+/// A model over sequences: `[batch, time, inputs]` to `[batch, time, outputs]`, where the output
+/// at each time depends only on inputs up to that time.
+pub trait SequenceModel {
+    /// Continues from the state in `cache`, and leaves the new state there for `Cache.commit`.
+    fn run(m: Self, mut t: torch.Tape, x: torch.Var, mut cache: torch.Cache) -> torch.Var fails { torch.ShapeError }
+
+    /// Runs a whole sequence from its beginning.
+    fn forward(m: Self, mut t: torch.Tape, x: torch.Var) -> torch.Var fails { torch.ShapeError } {
+        let cache = torch.Cache.new()
+        SequenceModel.run(m, mut t, x, mut cache)?
+    }
+}
+
+/// The cached state for `[batch, hidden]`, or zeros at the beginning of a sequence.
+priv fn state_or_zeros(mut c: torch.Cache, mut t: torch.Tape, batch: u64, hidden: u64) -> torch.Var {
+    match c.next_held(mut t) {
+        .Some(v) => v
+        .None => t.leaf(torch.Tensor.zeros([batch, hidden]))
+    }
+}

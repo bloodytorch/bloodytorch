@@ -1,0 +1,12 @@
+/// Batches of token sequences: what the loaders in `torch.data` make and the models in
+/// `torch.models` train on.
+namespace torch
+
+/// `batch` windows laid end to end, and for each token the one that follows it.
+@derive(Eq, Show)
+pub struct WindowBatch { pub ids: Vec<u64>, pub targets: Vec<u64>, pub batch: u64 }
+
+/// `batch` pairs laid end to end, each padded at its end to the longest in the batch. `target_in`
+/// begins with the start token, and `target_out` is the same target ending with the stop token.
+@derive(Eq, Show)
+pub struct PairBatch { pub source: Vec<u64>, pub target_in: Vec<u64>, pub target_out: Vec<u64>, pub batch: u64 }

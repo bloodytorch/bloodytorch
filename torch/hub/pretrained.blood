@@ -1,0 +1,230 @@
+/// Builds language models from Hugging Face model folders: the GPT-2 and Llama families.
+namespace torch.hub
+
+/// A language model with trained weights.
+pub struct Pretrained {
+    pub params: torch.Params
+    pub model: torch.models.LanguageModel<torch.models.Decoder>
+    pub config: torch.models.TransformerConfig
+}
+
+/// Loads the model in `folder`, which needs `config.json` and the weights: `model.safetensors` or
+/// `pytorch_model.bin`, whole or split into parts with an `.index.json`.
+pub fn Pretrained.load(folder: str) -> Pretrained needs { std.sys.Fs } fails { std.sys.IoError, torch.io.CheckpointError } { Pretrained.load_as(folder, .F32)? }
+
+/// `load`, storing the weights of matrix products as `dtype` (see
+/// `torch.models.LanguageModel.store_weights`). Each tensor is converted as soon as it is read, so the
+/// model never has to fit in memory as `f32`.
+pub fn Pretrained.load_as(folder: str, dtype: torch.Dtype) -> Pretrained needs { std.sys.Fs } fails { std.sys.IoError, torch.io.CheckpointError } { Pretrained.load_with(folder, dtype, false)? }
+
+/// `load_as`; `pure` stores the output layer as `dtype` too (see
+/// `torch.models.LanguageModel.storage_types`).
+pub fn Pretrained.load_with(folder: str, dtype: torch.Dtype, pure: bool) -> Pretrained needs { std.sys.Fs } fails { std.sys.IoError, torch.io.CheckpointError } {
+    if !dtype.can_encode() { fail unsupported("storing weights as ${dtype.name()}") }
+    let text = std.sys.Fs.read("$folder/config.json")?
+    let spec = read_spec(text) catch { std.json.Bad { at, expected, .. } => fail torch.io.CheckpointError.Malformed { why: "config.json at byte $at: expected $expected" }, _ => ? }
+    let files = torch.io.WeightFiles.open(weight_paths(folder)?)?
+    let p = torch.Params.blank()
+    let model = build(mut p, spec)
+    let to = Storage { uses: uses_of(model, p)?, dtypes: model.storage_types(p, dtype, pure) }
+    match spec.family {
+        .Gpt2 => fill_gpt2(mut p, to, files, spec)?
+        .Llama => fill_llama(mut p, to, files, spec)?
+    }
+    check_filled(p)?
+    Pretrained { params: move p, model: move model, config: spec.config }
+}
+
+/// The model that `spec` describes, with parameters of the right shapes but no values.
+priv fn build(mut p: torch.Params, spec: Spec) -> torch.models.LanguageModel<torch.models.Decoder> {
+    let rng = std.rand.seeded(0)
+    let body = torch.models.Decoder.new(mut p, "decoder", spec.config, mut rng)
+    let head: torch.models.HeadKind = if spec.tied { .Tied } else { .Separate(false) }
+    torch.models.LanguageModel.with_head<torch.models.Decoder>(mut p, spec.vocab, spec.config.width, move body, head, mut rng)
+}
+
+priv fn uses_of(model: torch.models.LanguageModel<torch.models.Decoder>, p: torch.Params) -> Vec<u8> fails { torch.io.CheckpointError } {
+    model.weight_uses(p) catch { _ => fail torch.io.CheckpointError.Malformed { why: "the model's shapes don't fit together" } }
+}
+
+/// Fails unless every parameter got its values.
+priv fn check_filled(p: torch.Params) fails { torch.io.CheckpointError } {
+    for i in 0..p.len() {
+        let v = p.value(i)
+        let empty = if v.dtype == .F32 { v.data.len() != torch.numel(v.shape) } else { v.packed.is_empty() }
+        if empty { fail torch.io.CheckpointError.Missing { name: p.name(i).to_owned() } }
+    }
+}
+
+/// How to store each parameter as it is filled in.
+priv struct Storage { uses: Vec<u8>, dtypes: Vec<torch.Dtype> }
+
+/// The weight files of a model folder.
+priv fn weight_paths(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, torch.io.CheckpointError } {
+    for name in ["model.safetensors", "pytorch_model.bin"] {
+        let path = "$folder/$name"
+        if std.sys.Fs.exists(path)? { return [path] }
+        let index = "$path.index.json"
+        if std.sys.Fs.exists(index)? {
+            let names = part_names(std.sys.Fs.read(index)?) catch { std.json.Bad { at, expected, .. } => fail torch.io.CheckpointError.Malformed { why: "$index at byte $at: expected $expected" }, _ => ? }
+            for n in names {
+                if n.contains("/") { fail torch.io.CheckpointError.Malformed { why: "$index names a file outside its folder" } }
+            }
+            return ["$folder/$n" for n in names]
+        }
+    }
+    fail torch.io.CheckpointError.Missing { name: "$folder/model.safetensors or pytorch_model.bin" }
+}
+
+/// The distinct files that an index lists.
+priv fn part_names(index: [u8]) -> Vec<str> fails { std.json.Bad } {
+    let names: Vec<str> = []
+    let map = std.json.Cursor.new(index).field("weight_map")?
+    while map.next_field()? is .Some(f) {
+        let name = f.value.as_str()?
+        if !names.contains(name) { names.push(move name) }
+    }
+    names
+}
+
+@derive(Copy)
+priv enum Family { Gpt2, Llama }
+
+/// What `config.json` says.
+@derive(Copy)
+priv struct Spec { family: Family, config: torch.models.TransformerConfig, vocab: u64, tied: bool }
+
+priv fn unsupported(what: str) -> torch.io.CheckpointError { torch.io.CheckpointError.Unsupported { what: what.clone() } }
+
+priv fn read_spec(text: [u8]) -> Spec fails { std.json.Bad, torch.io.CheckpointError } {
+    let c = std.json.Cursor.new(text)
+    let kind = c.str_or("model_type", "")?
+    let spec = if kind == "gpt2" { read_gpt2(c)? } else if kind == "llama" { read_llama(c)? } else { fail unsupported("model type '$kind'; only gpt2 and llama") }
+    if !spec.config.is_valid() || spec.vocab == 0 { fail torch.io.CheckpointError.Malformed { why: "config.json has sizes that don't fit together" } }
+    spec
+}
+
+priv fn read_gpt2(c: std.json.Cursor) -> Spec fails { std.json.Bad, torch.io.CheckpointError } {
+    if c.bool_or("scale_attn_by_inverse_layer_idx", false)? || !c.bool_or("scale_attn_weights", true)? { fail unsupported("GPT-2 with changed attention scaling") }
+    let config = torch.models.TransformerConfig {
+        width: c.field("n_embd")?.as_u64()?
+        heads: c.field("n_head")?.as_u64()?
+        layers: c.field("n_layer")?.as_u64()?
+        context: c.field("n_positions")?.as_u64()?
+        inner: optional_size(c, "n_inner")?
+        activation: hf_activation(c.str_or("activation_function", "gelu_new")?)?
+        norm_eps: c.f64_or("layer_norm_epsilon", 0.00001)?.to_f32()
+    }
+    Spec { family: .Gpt2, config, vocab: c.field("vocab_size")?.as_u64()?, tied: c.bool_or("tie_word_embeddings", true)? }
+}
+
+priv fn read_llama(c: std.json.Cursor) -> Spec fails { std.json.Bad, torch.io.CheckpointError } {
+    if c.get_field("rope_scaling")? is .Some(r) {
+        if r.kind()? != .Null { fail unsupported("rope_scaling") }
+    }
+    let bias = c.bool_or("attention_bias", false)?
+    if c.bool_or("mlp_bias", false)? != bias { fail unsupported("bias in only some layers") }
+    let config = torch.models.TransformerConfig {
+        width: c.field("hidden_size")?.as_u64()?
+        heads: c.field("num_attention_heads")?.as_u64()?
+        layers: c.field("num_hidden_layers")?.as_u64()?
+        context: c.u64_or("max_position_embeddings", 2048)?
+        inner: optional_size(c, "intermediate_size")?
+        activation: hf_activation(c.str_or("hidden_act", "silu")?)?
+        norm_kind: .Rms
+        norm_eps: c.f64_or("rms_norm_eps", 0.000001)?.to_f32()
+        positions: .Rotary(c.f64_or("rope_theta", 10000.0)?.to_f32())
+        kv_heads: optional_size(c, "num_key_value_heads")?
+        gated: true
+        bias
+    }
+    if optional_size(c, "head_dim")? is .Some(d) {
+        if config.heads == 0 || d != config.width / config.heads { fail unsupported("a head_dim other than hidden_size / num_attention_heads") }
+    }
+    Spec { family: .Llama, config, vocab: c.field("vocab_size")?.as_u64()?, tied: c.bool_or("tie_word_embeddings", false)? }
+}
+
+/// A number that may be missing or null.
+priv fn optional_size(c: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad } {
+    let .Some(v) = c.get_field(key)? else { return .None }
+    if v.kind()? == .Null { return .None }
+    .Some(v.as_u64()?)
+}
+
+priv fn hf_activation(name: str) -> torch.Activation fails { torch.io.CheckpointError } {
+    if name == "gelu_new" || name == "gelu_pytorch_tanh" { return torch.Activation.GeluTanh }
+    if name == "gelu" { return torch.Activation.Gelu }
+    if name == "silu" || name == "swish" { return torch.Activation.Silu }
+    if name == "relu" { return torch.Activation.Relu }
+    fail unsupported("activation '$name'")
+}
+
+/// Gives the parameter `name` its values, stored as `to` says.
+priv fn fill(mut p: torch.Params, to: Storage, name: str, move value: torch.Tensor) fails { torch.io.CheckpointError } {
+    let .Some(i) = p.find(name) else { fail torch.io.CheckpointError.Unexpected { name: name.clone() } }
+    let model = p.value(i).shape.clone()
+    let file = value.shape.clone()
+    let dtype = to.dtypes[i]
+    let stored = match torch.storage_for(to.uses[i], value.shape, dtype) {
+        .Some(transposed) => value.to_dtype(dtype, transposed) catch { _ => fail unsupported("storing $name as ${dtype.name()}") }
+        .None => value
+    }
+    p.set(i, move stored) catch { _ => fail torch.io.CheckpointError.Different { name: name.clone(), model, file, dtype: "F32" } }
+}
+
+/// Columns `from..from + width` of a matrix, or that part of a vector.
+priv fn columns(t: torch.Tensor, from: u64, width: u64) -> torch.Tensor {
+    let full = torch.last_dim(t.shape)
+    let out: Vec<f32> = []
+    for r in 0..if full == 0 { 0 } else { t.data.len() / full } { out.append_copy(t.data[r * full + from..r * full + from + width].to_vec()) }
+    let shape = t.shape.clone()
+    if full > 0 { shape[shape.len() - 1] = width }
+    torch.Tensor { shape, data: out }
+}
+
+/// GPT-2 stores the weight of a linear layer as `[inputs, outputs]`, unlike PyTorch's own layers
+/// and this library's. Biases stay as they are.
+priv fn turned(t: torch.Tensor) -> torch.Tensor { if t.shape.len() == 2 { t.transpose(0, 1) } else { t.clone() } }
+
+priv fn fill_gpt2(mut p: torch.Params, to: Storage, files: torch.io.WeightFiles, spec: Spec) needs { std.sys.Fs } fails { std.sys.IoError, torch.io.CheckpointError } {
+    let prefix: str = if files.contains("transformer.wte.weight") { "transformer." } else { "" }
+    let width = spec.config.width
+    fill(mut p, to, "embed.weight", files.read("${prefix}wte.weight")?)?
+    fill(mut p, to, "decoder.positions.weight", files.read("${prefix}wpe.weight")?)?
+    if !spec.tied { fill(mut p, to, "head.weight", files.read("lm_head.weight")?)? }
+    for i in 0..spec.config.layers {
+        for part in ["weight", "bias"] {
+            let from = "${prefix}h.$i"
+            let into = "decoder.$i"
+            fill(mut p, to, "$into.attn_norm.$part", files.read("$from.ln_1.$part")?)?
+            // One layer computes queries, keys and values side by side.
+            let joined = files.read("$from.attn.c_attn.$part")?
+            if torch.last_dim(joined.shape) != 3 * width { fail torch.io.CheckpointError.Malformed { why: "$from.attn.c_attn has the wrong size" } }
+            fill(mut p, to, "$into.attn.query.$part", turned(columns(joined, 0, width)))?
+            fill(mut p, to, "$into.attn.key.$part", turned(columns(joined, width, width)))?
+            fill(mut p, to, "$into.attn.value.$part", turned(columns(joined, 2 * width, width)))?
+            fill(mut p, to, "$into.attn.out.$part", turned(files.read("$from.attn.c_proj.$part")?))?
+            fill(mut p, to, "$into.ff_norm.$part", files.read("$from.ln_2.$part")?)?
+            fill(mut p, to, "$into.ff.up.$part", turned(files.read("$from.mlp.c_fc.$part")?))?
+            fill(mut p, to, "$into.ff.down.$part", turned(files.read("$from.mlp.c_proj.$part")?))?
+        }
+    }
+    for part in ["weight", "bias"] { fill(mut p, to, "decoder.out_norm.$part", files.read("${prefix}ln_f.$part")?)? }
+}
+
+priv fn fill_llama(mut p: torch.Params, to: Storage, files: torch.io.WeightFiles, spec: Spec) needs { std.sys.Fs } fails { std.sys.IoError, torch.io.CheckpointError } {
+    fill(mut p, to, "embed.weight", files.read("model.embed_tokens.weight")?)?
+    if !spec.tied { fill(mut p, to, "head.weight", files.read("lm_head.weight")?)? }
+    for i in 0..spec.config.layers {
+        let from = "model.layers.$i"
+        let into = "decoder.$i"
+        fill(mut p, to, "$into.attn_norm.weight", files.read("$from.input_layernorm.weight")?)?
+        fill(mut p, to, "$into.ff_norm.weight", files.read("$from.post_attention_layernorm.weight")?)?
+        let maps: [(str, str); 7] = [("self_attn.q_proj", "attn.query"), ("self_attn.k_proj", "attn.key"), ("self_attn.v_proj", "attn.value"), ("self_attn.o_proj", "attn.out"), ("mlp.up_proj", "ff.up"), ("mlp.gate_proj", "ff.gate"), ("mlp.down_proj", "ff.down")]
+        for m in maps {
+            fill(mut p, to, "$into.${m.1}.weight", files.read("$from.${m.0}.weight")?)?
+            if spec.config.bias { fill(mut p, to, "$into.${m.1}.bias", files.read("$from.${m.0}.bias")?)? }
+        }
+    }
+    fill(mut p, to, "decoder.out_norm.weight", files.read("model.norm.weight")?)?
+}

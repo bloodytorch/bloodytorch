@@ -1,0 +1,165 @@
+/// Times the CPU: matrix products of square and model sizes, elementwise operations and softmax,
+/// and whole training steps. Each case
+/// runs `WARMUP` times uncounted, then at least `RUNS` times and as many more as fit in
+/// `BUDGET_NS`, and prints the fastest run, the median, and the spread from the 10th to the 90th
+/// percentile as a share of the median. `bench/pytorch_bench.py` measures the same cases in
+/// PyTorch, and `bench/compare.py` alternates two builds.
+///
+///     blood run --release torch.examples.bench.main                    # everything
+///     blood run --release torch.examples.bench.main -- matmul          # or shapes, ops, or train
+///     blood run --release torch.examples.bench.main -- train w256      # only cases naming w256
+namespace torch.examples.bench
+
+priv const WARMUP: u64 = 2
+priv const RUNS: u64 = 10
+priv const BUDGET_NS: u64 = 1000000000
+priv const MAX_RUNS: u64 = 500
+priv const VOCAB: u64 = 1000
+priv const BATCH: u64 = 8
+priv const CONTEXT: u64 = 64
+
+/// The fastest run, the median, and the 10th and 90th percentiles, in nanoseconds.
+priv struct Stats { min: u64, median: u64, p10: u64, p90: u64, runs: u64 }
+
+priv fn stats(move times: Vec<u64>) -> Stats requires times.len() > 0 {
+    times.sort()
+    let n = times.len()
+    let median = if n % 2 == 1 { times[n / 2] } else { (times[n / 2 - 1] + times[n / 2]) / 2 }
+    Stats { min: times[0], median, p10: times[n / 10], p90: times[(9 * n) / 10 - (if n % 10 == 0 { 1 } else { 0 })], runs: n }
+}
+
+/// `x / 10` with one decimal, as text.
+priv fn tenths(x: u64) -> str { "${x / 10}.${x % 10}" }
+
+/// One line per case: `name: min .. us, median .. us, spread ..%, N runs`, then `extra`.
+priv fn report(name: str, s: Stats, extra: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let spread = 1000 * (s.p90 - s.p10) / std.num.max(s.median, 1)
+    std.sys.Stdio.write_out("$name: min ${tenths(s.min / 100)} us, median ${tenths(s.median / 100)} us, spread ${tenths(spread)}%, ${s.runs} runs$extra\n")?
+}
+
+/// Times `[batch, m, k] x [k, n]`, or `[batch, m, k] x [batch, k, n]` if `shared` is false.
+priv fn time_matmul(name: str, batch: u64, m: u64, k: u64, n: u64, shared: bool) needs { std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError } {
+    let rng = std.rand.seeded(7)
+    let p = torch.Params.new()
+    let lead: Vec<u64> = if batch == 1 { [] } else { [batch] }
+    let a_shape = lead.clone()
+    a_shape.append_copy([m, k].to_vec())
+    let b_shape: Vec<u64> = if shared { [k, n] } else { lead.clone() }
+    if !shared { b_shape.append_copy([k, n].to_vec()) }
+    let times: Vec<u64> = []
+    let spent: u64 = 0
+    let i: u64 = 0
+    while i < WARMUP + RUNS || (spent < BUDGET_NS && times.len() < MAX_RUNS) {
+        // A new tape each time, so memory doesn't grow with the runs.
+        let t = p.tape()
+        let a = t.leaf(torch.Tensor.randn(a_shape, 1.0f32, mut rng))
+        let b = t.leaf(torch.Tensor.randn(b_shape, 1.0f32, mut rng))
+        let started = std.perf.now_ns()
+        let c = t.matmul(a, b)?
+        let took = std.perf.now_ns() - started
+        t.value(c).data[0].black_box()
+        if i >= WARMUP {
+            times.push(took)
+            spent += took
+        }
+        i += 1
+    }
+    let s = stats(move times)
+    // GFLOPS = 2 m n k batch / ns, at the fastest run; in tenths.
+    let flops = 2 * batch * m * n * k
+    report("matmul $name ${batch}x${m}x${k}x${n}", s, ", ${tenths(10 * flops / std.num.max(s.min, 1))} GFLOPS at min")?
+}
+
+/// Times `op` on a `[rows, cols]` input `x` and a `[cols]` row `r`, forward and then backward
+/// through the sum of its output.
+priv fn time_op(name: str, rows: u64, cols: u64, op: (mut torch.Tape, torch.Var, torch.Var) -> torch.Var fails E) needs { std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError, E } {
+    let rng = std.rand.seeded(3)
+    let p = torch.Params.new()
+    let times: Vec<u64> = []
+    let spent: u64 = 0
+    let i: u64 = 0
+    while i < WARMUP + RUNS || (spent < BUDGET_NS && times.len() < MAX_RUNS) {
+        let t = p.tape()
+        let x = t.leaf(torch.Tensor.randn([rows, cols], 1.0f32, mut rng))
+        let r = t.leaf(torch.Tensor.randn([cols], 1.0f32, mut rng))
+        let started = std.perf.now_ns()
+        let out = op(mut t, x, r)?
+        t.backward(t.sum(out))?
+        let took = std.perf.now_ns() - started
+        t.grad(x)[0].black_box()
+        if i >= WARMUP {
+            times.push(took)
+            spent += took
+        }
+        i += 1
+    }
+    report("op $name ${rows}x${cols}", stats(move times), "")?
+}
+
+/// Times one `train_step` of a GPT-style model of `width` and `layers`, as `torch.cuda`'s bench.
+priv fn time_training(width: u64, layers: u64) needs { std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError } {
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let config = torch.models.TransformerConfig { width, heads: width / 32, layers, context: CONTEXT, dropout: 0.1f32 }
+    let body = torch.models.Decoder.new(mut p, "decoder", config, mut rng)
+    let m = torch.models.LanguageModel.new<torch.models.Decoder>(mut p, VOCAB, width, move body, mut rng)
+    let ids = [i * i * 31 % VOCAB for i in 0..BATCH * CONTEXT]
+    let targets = [(i + 1) * (i + 1) * 31 % VOCAB for i in 0..BATCH * CONTEXT]
+    let opt = torch.optim.Adam.new(p, torch.optim.AdamOptions { lr: 0.001f32 })
+    let times: Vec<u64> = []
+    let loss = 0.0f32
+    for i in 0..WARMUP + RUNS {
+        let started = std.perf.now_ns()
+        loss = m.train_step(mut p, mut opt, ids, targets, BATCH, .Some(1.0f32))?
+        if i >= WARMUP { times.push(std.perf.now_ns() - started) }
+    }
+    report("train w$width-l$layers", stats(move times), ", ${p.count()} parameters, loss after ${WARMUP + RUNS} steps $loss")?
+}
+
+/// Whether the case called `name` is selected by `filter` (empty selects every case).
+priv fn wanted(name: str, filter: str) -> bool { filter.is_empty() || name.contains(filter) }
+
+priv fn run(part: str, filter: str) needs { std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError } {
+    if part == "all" || part == "matmul" {
+        for s in [16u64, 64, 128, 256, 512, 1024, 2048] {
+            if wanted("square-$s", filter) { time_matmul("square-$s", 1, s, s, s, true)? }
+        }
+    }
+    if part == "all" || part == "shapes" {
+        let rows = BATCH * CONTEXT
+        for w in [64u64, 256, 512] {
+            let heads = w / 32
+            if wanted("w$w-qkv", filter) { time_matmul("w$w-qkv", 1, rows, w, w, true)? }
+            if wanted("w$w-ff-up", filter) { time_matmul("w$w-ff-up", 1, rows, w, 4 * w, true)? }
+            if wanted("w$w-ff-down", filter) { time_matmul("w$w-ff-down", 1, rows, 4 * w, w, true)? }
+            if wanted("w$w-head", filter) { time_matmul("w$w-head", 1, rows, w, VOCAB, true)? }
+            if wanted("w$w-scores", filter) { time_matmul("w$w-scores", BATCH * heads, CONTEXT, 32, CONTEXT, false)? }
+            if wanted("w$w-mix", filter) { time_matmul("w$w-mix", BATCH * heads, CONTEXT, CONTEXT, 32, false)? }
+        }
+    }
+    if part == "all" || part == "ops" {
+        let rows = BATCH * CONTEXT
+        if wanted("gelu", filter) { time_op("gelu", rows, 1024) { mut t, x, _r => t.activate(x, .Gelu) }? }
+        if wanted("softmax", filter) { time_op("softmax", rows, 1024) { mut t, x, _r => t.softmax(x)? }? }
+        if wanted("add-row", filter) { time_op("add-row", rows, 1024) { mut t, x, r => t.add(x, r)? }? }
+        let targets = [(i + 1) * (i + 1) * 31 % VOCAB for i in 0..rows]
+        if wanted("cross-entropy", filter) { time_op("cross-entropy", rows, VOCAB) { mut t, x, _r => t.cross_entropy(x, targets)? }? }
+    }
+    if part == "all" || part == "train" {
+        if wanted("w64", filter) { time_training(64, 2)? }
+        if wanted("w256", filter) { time_training(256, 4)? }
+        if wanted("w512", filter) { time_training(512, 6)? }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError } {
+    let args = std.os.args()
+    let part: str = if args.len() == 0 { "all" } else { args[0].clone() }
+    let filter: str = if args.len() < 2 { "" } else { args[1].clone() }
+    if args.len() > 2 || (part != "all" && part != "matmul" && part != "shapes" && part != "ops" && part != "train") {
+        std.sys.Stdio.eprintln("usage: bench [all|matmul|shapes|ops|train] [NAME_PART]")
+        return 2
+    }
+    run(part, filter)?
+    0
+}

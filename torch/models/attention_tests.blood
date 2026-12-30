@@ -1,0 +1,62 @@
+namespace torch.models
+
+/// Self-attention over two sequences of three positions, and the gradient of every parameter
+/// and of the input, which comes last.
+priv fn attend_once(p: torch.Params, a: Attention, x: torch.Tensor, mask: AttentionMask) -> (Vec<f32>, Vec<Vec<f32>>) fails { torch.ShapeError } {
+    let t = p.tape()
+    let v = t.leaf(x.clone())
+    let y = a.forward(mut t, v, v, mask)?
+    let loss = t.sum(y)
+    t.backward(loss)?
+    let out = t.value(y).data.clone()
+    let input = t.grad(v).to_vec()
+    let grads = torch.Tape.into_param_grads(move t)
+    grads.push(move input)
+    (out, grads)
+}
+
+priv fn all_finite(xs: [f32]) -> bool {
+    for x in xs {
+        if x.is_nan() || x.is_infinite() { return false }
+    }
+    true
+}
+
+test "attention with every position hidden gives zeros and finite gradients, as PyTorch without weights" {
+    let rng = std.rand.seeded(3)
+    let p = torch.Params.new()
+    let a = Attention.new(mut p, "attn", TransformerConfig { width: 8, heads: 2, layers: 1, context: 4 }, mut rng)
+    let bias = p.find("attn.out.bias") ?? 0
+    p.set(bias, torch.Tensor.randn([8], 1.0f32, mut rng))?
+    let x = torch.Tensor.randn([2, 3, 8], 1.0f32, mut rng)
+    // The whole first sequence is padding: nothing to read, so only the output's bias is left.
+    let (out, grads) = attend_once(p, a, x, AttentionMask { keep: [false, false, false, true, true, false] })?
+    for q in 0..3 { assert out[q * 8..(q + 1) * 8].to_vec() == p.value(bias).data }
+    assert all_finite(out)
+    for g in grads { assert all_finite(g) }
+    // The other sequence gives what it gives alone.
+    let (alone, _) = attend_once(p, a, torch.Tensor.from_vec([1, 3, 8], x.data[24..48].to_vec())?, AttentionMask { keep: [true, true, false] })?
+    assert all_close(out[24..48], alone, 0.000001f32)
+}
+
+test "a causal query that only sees padding gives zeros" {
+    let rng = std.rand.seeded(3)
+    let p = torch.Params.new()
+    let a = Attention.new(mut p, "attn", TransformerConfig { width: 8, heads: 2, layers: 1, context: 4 }, mut rng)
+    let x = torch.Tensor.randn([1, 3, 8], 1.0f32, mut rng)
+    let (out, grads) = attend_once(p, a, x, AttentionMask { causal: true, keep: [false, true, true] })?
+    // The output's bias starts at zero.
+    assert out[0..8].to_vec() == Vec.filled<f32>(8, 0.0f32)
+    assert all_finite(out) && out[8..16].to_vec() != Vec.filled<f32>(8, 0.0f32)
+    for g in grads { assert all_finite(g) }
+}
+
+test "NaN in what attention reads is not hidden" {
+    let rng = std.rand.seeded(3)
+    let p = torch.Params.new()
+    let a = Attention.new(mut p, "attn", TransformerConfig { width: 8, heads: 2, layers: 1, context: 4 }, mut rng)
+    let x = torch.Tensor.randn([1, 3, 8], 1.0f32, mut rng)
+    x.data[9] = std.f32.NAN
+    let (out, _) = attend_once(p, a, x, AttentionMask {})?
+    for y in out { assert y.is_nan() }
+}

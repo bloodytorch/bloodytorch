@@ -1,0 +1,160 @@
+/// The NVIDIA driver: memory, programs and launches on one GPU.
+namespace torch.cuda
+
+pub extern service Cu {
+    fn init(flags: u32) -> i32 = "cuInit"
+    fn device_get(mut dev: i32, ordinal: i32) -> i32 = "cuDeviceGet"
+    fn ctx_create(mut ctx: u64, flags: u32, dev: i32) -> i32 = "cuCtxCreate_v2"
+    fn ctx_destroy(ctx: u64) -> i32 = "cuCtxDestroy_v2"
+    fn finish() -> i32 = "cuCtxSynchronize"
+    fn alloc(mut ptr: u64, bytes: u64) -> i32 = "cuMemAlloc_v2"
+    fn free(ptr: u64) -> i32 = "cuMemFree_v2"
+    fn fill(ptr: u64, value: u32, count: u64) -> i32 = "cuMemsetD32_v2"
+    fn upload(dst: u64, @ptr src: [f32], bytes: u64) -> i32 = "cuMemcpyHtoD_v2"
+    fn download(@ptr mut dst: [f32], src: u64, bytes: u64) -> i32 = "cuMemcpyDtoH_v2"
+    fn module_load(mut m: u64, @ptr image: [u8], count: u32, @ptr options: [u32], @ptr values: [u64]) -> i32 = "cuModuleLoadDataEx"
+    fn get_function(mut f: u64, m: u64, @ptr name: [u8]) -> i32 = "cuModuleGetFunction"
+    fn launch(f: u64, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, shared: u32, stream: u64, @ptr params: [u64], extra: u64) -> i32 = "cuLaunchKernel"
+    /// With `bytes` 0 this only returns the address of `to`.
+    fn address(@ptr mut to: [u64], @ptr from: [u64], bytes: u64) -> u64 = "mempcpy"
+}
+
+/// A driver call that failed, with the driver's `CUresult` number, or its message for a program
+/// it couldn't compile.
+@derive(Eq, Show)
+pub enum CudaError {
+    Failed { call: str, code: i32 }
+    BadProgram { log: str }
+}
+
+priv fn checked(call: str, code: i32) fails { CudaError } {
+    if code != 0i32 { fail CudaError.Failed { call: call.clone(), code } }
+}
+
+/// The most arguments a kernel takes.
+pub const MAX_ARGS: u64 = 16
+
+/// Threads in a block, for every kernel.
+pub const BLOCK: u64 = 256
+
+/// A GPU with this library's programs loaded.
+pub struct Device {
+    priv ctx: u64
+    priv kernels: Vec<u64>
+    /// The address of the arguments, then the arguments. The driver reads them during `launch`.
+    priv args: Vec<u64>
+    /// Unused memory by size, kept because asking the driver for more is slow.
+    priv pool: Map<u64, Vec<u64>>
+}
+
+/// A block of GPU memory holding 32-bit numbers.
+@derive(Copy)
+pub struct Buffer { priv ptr: u64, priv capacity: u64 }
+
+/// Starts the first GPU. Close it with `close`.
+pub fn Device.open() -> Device needs { Cu } fails { CudaError } {
+    checked("cuInit", Cu.init(0u32))?
+    let dev = 0i32
+    checked("cuDeviceGet", Cu.device_get(mut dev, 0i32))?
+    let ctx: u64 = 0
+    // Flag 4 sleeps while waiting instead of keeping a processor busy.
+    checked("cuCtxCreate", Cu.ctx_create(mut ctx, 4u32, dev))?
+    let (names, program) = all_kernels()
+    let module = load_program(program)?
+    let kernels: Vec<u64> = []
+    for n in names {
+        let f: u64 = 0
+        checked("cuModuleGetFunction ${n}", Cu.get_function(mut f, module, std.bytes.of_str("${n}\0")))?
+        kernels.push(f)
+    }
+    let args = Vec.filled<u64>(MAX_ARGS + 1, 0)
+    let at = Cu.address(mut args, [0], 0)
+    args[0] = at + 8
+    Device { ctx, kernels, args, pool: Map.new() }
+}
+
+/// Compiles PTX for this GPU.
+priv fn load_program(text: str) -> u64 needs { Cu } fails { CudaError } {
+    let log = Vec.filled<u64>(512, 0)
+    let log_at = Cu.address(mut log, [0], 0)
+    let module: u64 = 0
+    // Options 5 and 6 are the error log and its size in bytes.
+    let code = Cu.module_load(mut module, std.bytes.of_str("${text}\0"), 2u32, [5u32, 6u32], [log_at, 4088])
+    if code != 0i32 {
+        let bytes: Vec<u8> = []
+        for w in log {
+            for i in 0..8 {
+                let b = ((w >> (8 * i)) & 255).to_u8()
+                if b != 0 { bytes.push(b) }
+            }
+        }
+        fail CudaError.BadProgram { log: std.text.from_utf8_lossy(bytes) }
+    }
+    module
+}
+
+/// Frees everything on the GPU that came from this device.
+pub fn Device.close(move d: Device) needs { Cu } { let _ = Cu.ctx_destroy(d.ctx) }
+
+/// `n` rounded up to 1 or 1.5 times a power of two, so that similar sizes share memory.
+priv fn rounded(n: u64) -> u64 {
+    let size: u64 = 64
+    while size < n {
+        if size + size / 2 >= n { return size + size / 2 }
+        size *= 2
+    }
+    size
+}
+
+/// Memory for `count` numbers, with whatever it held before.
+pub fn Device.alloc(mut d: Device, count: u64) -> Buffer needs { Cu } fails { CudaError } {
+    let capacity = rounded(count)
+    let kept = d.pool.lookup(capacity) ?? []
+    if kept.len() > 0 {
+        let ptr = kept[kept.len() - 1]
+        kept.truncate(kept.len() - 1)
+        d.pool.insert(capacity, move kept)
+        return Buffer { ptr, capacity }
+    }
+    let ptr: u64 = 0
+    checked("cuMemAlloc", Cu.alloc(mut ptr, 4 * capacity))?
+    Buffer { ptr, capacity }
+}
+
+/// Lets later calls reuse `b`.
+pub fn Device.release(mut d: Device, b: Buffer) {
+    let kept = d.pool.lookup(b.capacity) ?? []
+    kept.push(b.ptr)
+    d.pool.insert(b.capacity, move kept)
+}
+
+pub fn Device.zero(mut d: Device, b: Buffer, count: u64) needs { Cu } fails { CudaError } { if count > 0 { checked("cuMemsetD32", Cu.fill(b.ptr, 0u32, count))? } }
+
+pub fn Device.write(mut d: Device, b: Buffer, data: [f32]) needs { Cu } fails { CudaError } requires data.len() <= b.capacity { if data.len() > 0 { checked("cuMemcpyHtoD", Cu.upload(b.ptr, data, 4 * data.len()))? } }
+
+/// A new buffer holding `data`.
+pub fn Device.upload(mut d: Device, data: [f32]) -> Buffer needs { Cu } fails { CudaError } {
+    let b = d.alloc(data.len())?
+    d.write(b, data)?
+    b
+}
+
+/// A new buffer of whole numbers below 2^32.
+pub fn Device.upload_ids(mut d: Device, ids: [u64]) -> Buffer needs { Cu } fails { CudaError } { d.upload([std.f32.from_bits(i.to_u32()) for i in ids])? }
+
+/// The first `count` numbers of `b`, once every launch so far has finished.
+pub fn Device.read(mut d: Device, b: Buffer, count: u64) -> Vec<f32> needs { Cu } fails { CudaError } requires count <= b.capacity {
+    let out = Vec.filled<f32>(count, 0.0f32)
+    if count > 0 { checked("cuMemcpyDtoH", Cu.download(mut out, b.ptr, 4 * count))? }
+    out
+}
+
+/// Waits for every launch so far.
+pub fn Device.finish(mut d: Device) needs { Cu } fails { CudaError } { checked("cuCtxSynchronize", Cu.finish())? }
+
+/// Runs `kernel` on `blocks` blocks of threads, after every launch so far.
+pub fn Device.launch(mut d: Device, kernel: Kernel, blocks: u64, args: [u64]) needs { Cu } fails { CudaError } requires args.len() <= MAX_ARGS {
+    if blocks == 0 { return }
+    for i in 0..args.len() { d.args[i + 1] = args[i] }
+    checked("cuLaunchKernel", Cu.launch(d.kernels[kernel_index(kernel)], blocks.to_u32(), 1u32, 1u32, BLOCK.to_u32(), 1u32, 1u32, 0u32, 0, d.args, 0))?
+}

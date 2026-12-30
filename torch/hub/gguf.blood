@@ -1,0 +1,209 @@
+/// Llama-family models from llama.cpp's `.gguf` files, with their weights kept in the file's own
+/// types: `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q4_K` and `Q6_K`.
+namespace torch.hub
+
+/// The tokenizer that a `.gguf` file carries, for `torch.text.Tokenizer.from_vocab`.
+pub struct GgufVocab {
+    /// `gpt2` for byte-level BPE, `llama` for SentencePiece.
+    pub model: str
+    /// llama.cpp's name for how text is split before BPE, such as `smollm` or `llama-bpe`.
+    pub pre: str
+    /// Each token's text, by id.
+    pub tokens: Vec<str>
+    /// The BPE merges, highest priority first, as `"left right"`.
+    pub merges: Vec<str>
+    pub bos: Option<u64>
+    pub eos: Option<u64>
+}
+
+/// The start of a `.gguf` file: its header and metadata, everything before the tensor data.
+priv struct Header { bytes: Vec<u8>, info: gguf.Info }
+
+priv fn bad(path: str, why: str) -> torch.io.CheckpointError { torch.io.CheckpointError.Malformed { why: "$path: $why" } }
+
+/// Reads more of the file until the whole header is in memory.
+priv fn read_header(path: str) -> Header needs { std.sys.Fs } fails { std.sys.IoError, torch.io.CheckpointError } {
+    let size = torch.io.size_of_file(path)?
+    let want = std.num.min(size, 4u64 << 20)
+    loop {
+        let bytes = torch.io.read_file_range(path, 0, want)?
+        let info = gguf.inspect(bytes, size)
+        if info.status == .Ok { return Header { bytes, info } }
+        if info.status != .NeedMoreBytes || want == size { fail bad(path, "not a valid GGUF file (${info.status})") }
+        want = std.num.min(size, 4 * want)
+    }
+}
+
+priv fn text_of(h: Header, key: str) -> Option<str> { gguf.get_str(h.bytes, key) }
+
+priv fn size_of(h: Header, key: str) -> Option<u64> {
+    let .Some(e) = gguf.find_kv(h.bytes, key) else { return .None }
+    if e.as_u64(h.bytes) is .Some(v) { return .Some(v) }
+    if e.as_u32(h.bytes) is .Some(v) { return .Some(v.to_u64()) }
+    .None
+}
+
+priv fn float_of(h: Header, key: str) -> Option<f32> {
+    let .Some(e) = gguf.find_kv(h.bytes, key) else { return .None }
+    if e.as_f32(h.bytes) is .Some(v) { return .Some(v) }
+    if e.as_f64(h.bytes) is .Some(v) { return .Some(v.to_f32()) }
+    .None
+}
+
+/// The strings of an array entry, or `None` if it is missing or holds something else. Fails if
+/// one of them isn't valid UTF-8.
+priv fn strings_of(h: Header, key: str) -> Option<Vec<str>> fails { torch.io.CheckpointError } {
+    let .Some(e) = gguf.find_kv(h.bytes, key) else { return .None }
+    let .Some(a) = e.as_array_info(h.bytes) else { return .None }
+    if a.elem_type != .String { return .None }
+    let out: Vec<str> = []
+    let at = a.data_offset
+    for i in 0..a.count {
+        let .Some(r) = gguf.read_str_span(h.bytes, at, gguf.MAX_STR_LEN) else { return .None }
+        let .Some(text) = r.span.to_str(h.bytes) else { fail torch.io.CheckpointError.Malformed { why: "$key[$i] isn't valid UTF-8" } }
+        out.push(text)
+        at = r.next
+    }
+    .Some(out)
+}
+
+/// The tensors of the file by name.
+priv fn tensor_table(h: Header) -> Map<str, gguf.TensorInfo> {
+    let out: Map<str, gguf.TensorInfo> = Map.new()
+    let it = gguf.TensorIter.new(h.info)
+    while it.next(h.bytes) is .Some(t) { out.insert(t.name.to_str(h.bytes) ?? "", t) }
+    out
+}
+
+/// The tensor type that ggml numbers `code`.
+priv fn ggml_dtype(code: u32) -> Option<torch.Dtype> {
+    match code {
+        0 => .Some(.F32)
+        1 => .Some(.F16)
+        2 => .Some(.Q4_0)
+        3 => .Some(.Q4_1)
+        6 => .Some(.Q5_0)
+        8 => .Some(.Q8_0)
+        12 => .Some(.Q4_K)
+        14 => .Some(.Q6_K)
+        30 => .Some(.BF16)
+        _ => .None
+    }
+}
+
+/// How a GGUF tensor becomes a parameter.
+@derive(Copy, Eq)
+priv enum Role {
+    /// A vector, as it is.
+    Vector
+    /// A lookup table, `[rows, width]`, or a linear layer's weight, `[outputs, inputs]`: GGUF's
+    /// first dimension is the last one here.
+    Matrix
+    /// A query or key projection with `heads` heads, whose rows llama.cpp's converter reordered.
+    Rotated { heads: u64 }
+}
+
+/// The model in the `.gguf` file at `path`, which must be of the `llama` architecture (Llama,
+/// SmolLM, Mistral and others that share it). Weights keep the file's types: a `Q4_K_M` file
+/// becomes `Q4_K`, `Q6_K`, `Q5_0` and `Q8_0` tensors. They can only generate; training them
+/// fails with `torch.ShapeError.Stored`.
+pub fn Pretrained.load_gguf(path: str) -> Pretrained needs { std.sys.Fs } fails { std.sys.IoError, torch.io.CheckpointError } {
+    let h = read_header(path)?
+    let arch = text_of(h, "general.architecture") ?? ""
+    if arch != "llama" { fail unsupported("GGUF architecture '$arch'; only llama") }
+    let tensors = tensor_table(h)
+    let .Some(embed) = tensors.lookup("token_embd.weight") else { fail torch.io.CheckpointError.Missing { name: "token_embd.weight" } }
+    let .Some(width) = size_of(h, "llama.embedding_length") else { fail bad(path, "no llama.embedding_length") }
+    let .Some(layers) = size_of(h, "llama.block_count") else { fail bad(path, "no llama.block_count") }
+    let .Some(heads) = size_of(h, "llama.attention.head_count") else { fail bad(path, "no llama.attention.head_count") }
+    let kv_heads = size_of(h, "llama.attention.head_count_kv") ?? heads
+    let config = torch.models.TransformerConfig {
+        width, heads, layers
+        context: size_of(h, "llama.context_length") ?? 2048
+        inner: size_of(h, "llama.feed_forward_length")
+        activation: .Silu
+        norm_kind: .Rms
+        norm_eps: float_of(h, "llama.attention.layer_norm_rms_epsilon") ?? 0.00001f32
+        positions: .Rotary(float_of(h, "llama.rope.freq_base") ?? 10000.0f32)
+        kv_heads: .Some(kv_heads)
+        gated: true
+        bias: false
+    }
+    if !config.is_valid() { fail bad(path, "sizes that don't fit together") }
+    if size_of(h, "llama.rope.dimension_count") is .Some(d) {
+        if d != width / heads { fail unsupported("rotary positions on only part of each head") }
+    }
+    if text_of(h, "llama.rope.scaling.type") is .Some(kind) {
+        if kind != "none" { fail unsupported("rope scaling '$kind'") }
+    }
+    let spec = Spec { family: .Llama, config, vocab: embed.dims[1], tied: !tensors.contains("output.weight") }
+    let p = torch.Params.blank()
+    let model = build(mut p, spec)
+    load_tensor(mut p, path, h, tensors, "token_embd.weight", "embed.weight", .Matrix)?
+    load_tensor(mut p, path, h, tensors, "output_norm.weight", "decoder.out_norm.weight", .Vector)?
+    if !spec.tied { load_tensor(mut p, path, h, tensors, "output.weight", "head.weight", .Matrix)? }
+    for i in 0..layers {
+        let (from, to) = ("blk.$i", "decoder.$i")
+        load_tensor(mut p, path, h, tensors, "$from.attn_norm.weight", "$to.attn_norm.weight", .Vector)?
+        load_tensor(mut p, path, h, tensors, "$from.ffn_norm.weight", "$to.ff_norm.weight", .Vector)?
+        load_tensor(mut p, path, h, tensors, "$from.attn_q.weight", "$to.attn.query.weight", .Rotated(heads))?
+        load_tensor(mut p, path, h, tensors, "$from.attn_k.weight", "$to.attn.key.weight", .Rotated(kv_heads))?
+        let plain: [(str, str); 5] = [("attn_v", "attn.value"), ("attn_output", "attn.out"), ("ffn_gate", "ff.gate"), ("ffn_up", "ff.up"), ("ffn_down", "ff.down")]
+        for m in plain { load_tensor(mut p, path, h, tensors, "$from.${m.0}.weight", "$to.${m.1}.weight", .Matrix)? }
+    }
+    check_filled(p)?
+    Pretrained { params: move p, model: move model, config }
+}
+
+/// Reads GGUF tensor `name` into parameter `to`.
+priv fn load_tensor(mut p: torch.Params, path: str, h: Header, tensors: Map<str, gguf.TensorInfo>, name: str, to: str, role: Role) needs { std.sys.Fs } fails { std.sys.IoError, torch.io.CheckpointError } {
+    let .Some(t) = tensors.lookup(name) else { fail torch.io.CheckpointError.Missing { name: name.clone() } }
+    let .Some(dtype) = ggml_dtype(t.elem_type) else { fail unsupported("GGUF tensor type ${t.elem_type}, in $name") }
+    let .Some(span) = gguf.tensor_data_span(h.info, t) else { fail bad(path, "tensor $name lies outside the file") }
+    let bytes = torch.io.read_file_range(path, span.offset, span.len)?
+    // Each stored row holds `dims[0]` values; there are `rows` of them.
+    let columns = t.dims[0]
+    let rows = t.dims[1] * t.dims[2] * t.dims[3]
+    if columns % dtype.block() != 0 || bytes.len() != rows * dtype.bytes_for(columns) { fail bad(path, "tensor $name has the wrong size") }
+    if role is .Rotated(heads) { bytes = unrotated_rows(bytes, rows, heads)? }
+    let shape: Vec<u64> = if role == .Vector { [columns * rows] } else { [rows, columns] }
+    let value = if dtype == .F32 {
+        torch.Tensor { shape, data: [std.f32.from_bits(std.bytes.load_u32_le(bytes, 4 * j)) for j in 0..rows * columns] }
+    } else {
+        torch.Tensor.from_packed(shape, dtype, move bytes, false) catch { _ => fail bad(path, "tensor $name has the wrong size") }
+    }
+    let .Some(i) = p.find(to) else { fail torch.io.CheckpointError.Unexpected { name: name.clone() } }
+    let model = p.value(i).shape.clone()
+    let file = value.shape.clone()
+    p.set(i, move value) catch { _ => fail torch.io.CheckpointError.Different { name: name.clone(), model, file, dtype: dtype.name() } }
+}
+
+/// llama.cpp's converter interleaves the two halves of every head's rows, for its own way of
+/// rotating positions; this puts row `2 * j + s` of each head back at `s * half + j`.
+priv fn unrotated_rows(bytes: Vec<u8>, rows: u64, heads: u64) -> Vec<u8> fails { torch.io.CheckpointError } {
+    if heads == 0 || rows % (2 * heads) != 0 { fail torch.io.CheckpointError.Malformed { why: "rows that don't split into heads" } }
+    let size = bytes.len() / rows
+    let head = rows / heads
+    let half = head / 2
+    let out = Vec.filled<u8>(bytes.len(), 0)
+    for r in 0..rows {
+        let (h, within) = (r / head, r % head)
+        let to = h * head + (within % 2) * half + within / 2
+        for b in 0..size { out[to * size + b] = bytes[r * size + b] }
+    }
+    out
+}
+
+/// The tokenizer stored in the `.gguf` file at `path`.
+pub fn GgufVocab.load(path: str) -> GgufVocab needs { std.sys.Fs } fails { std.sys.IoError, torch.io.CheckpointError } {
+    let h = read_header(path)?
+    let .Some(tokens) = strings_of(h, "tokenizer.ggml.tokens")? else { fail torch.io.CheckpointError.Missing { name: "tokenizer.ggml.tokens" } }
+    GgufVocab {
+        model: text_of(h, "tokenizer.ggml.model") ?? ""
+        pre: text_of(h, "tokenizer.ggml.pre") ?? ""
+        tokens
+        merges: strings_of(h, "tokenizer.ggml.merges")? ?? []
+        bos: size_of(h, "tokenizer.ggml.bos_token_id")
+        eos: size_of(h, "tokenizer.ggml.eos_token_id")
+    }
+}

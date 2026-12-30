@@ -1,0 +1,196 @@
+namespace torch
+
+/// Where `got` and `want` first differ by more than `atol + rtol * |want|`, or `None`. Two NaNs
+/// are equal; so are two infinities of the same sign.
+priv fn first_difference(what: str, got: [f32], want: [f32], rtol: f32, atol: f32) -> Option<str> {
+    if got.len() != want.len() { return .Some("$what: ${got.len()} values, want ${want.len()}") }
+    for i in 0..got.len() {
+        let (g, w) = (got[i], want[i])
+        if g.is_nan() && w.is_nan() { continue }
+        if g == w { continue }
+        if !((g - w).abs() <= atol + rtol * w.abs()) { return .Some("$what[$i]: got $g, want $w") }
+    }
+    .None
+}
+
+/// Records `op` on the fixture's inputs, then checks its value and every input's gradient. `op`
+/// gives `None` if it failed.
+priv fn check_fixture(name: str, rtol: f32, atol: f32, op: (mut Tape, [Var]) -> Option<Var>) -> Option<str> fails { ShapeError } {
+    let .Some(f) = pytorch_fixture(name) else { return .Some("no fixture called '$name'") }
+    let p = Params.new()
+    let t = p.tape()
+    let vars = [t.leaf(Tensor.from_vec(f.shapes[i], f.inputs[i].clone())?) for i in 0..f.inputs.len()]
+    let .Some(out) = op(mut t, vars) else { return .Some("$name: the operation failed") }
+    if t.shape(out) != f.output_shape.view_of() { return .Some("$name: shape ${t.shape(out).to_vec()}, want ${f.output_shape}") }
+    let weights = t.leaf(Tensor.from_vec(f.output_shape, f.upstream.clone())?)
+    let loss = t.sum(t.mul(out, weights)?)
+    t.backward(loss)?
+    if first_difference("$name output", t.value(out).data, f.output, rtol, atol) is .Some(why) { return .Some(why) }
+    for i in 0..vars.len() {
+        if first_difference("$name gradient $i", t.grad(vars[i]), f.grads[i], rtol, atol) is .Some(why) { return .Some(why) }
+    }
+    .None
+}
+
+test "first_difference names the first element out of tolerance" {
+    assert first_difference("x", [1.0f32, 2.0f32], [1.0f32, 2.0f32], 0.0f32, 0.0f32) == .None
+    let why = first_difference("x", [1.0f32, 2.5f32, 9.0f32], [1.0f32, 2.0f32, 3.0f32], 0.1f32, 0.0f32) ?? ""
+    assert why.starts_with("x[1]: got 2.5")
+    assert first_difference("x", [std.f32.NAN], [std.f32.NAN], 0.0f32, 0.0f32) == .None
+    assert first_difference("x", [1.0f32], [1.0f32, 2.0f32], 0.0f32, 0.0f32) == .Some("x: 1 values, want 2")
+}
+
+test "matrix products and their gradients match PyTorch" {
+    for name in ["matmul 3x5 by 5x4", "matmul batched 2x3x5 by 2x5x4", "matmul batched 2x3x5 by shared 5x4"] {
+        assert check_fixture(name, 0.00001f32, 0.000001f32) { mut t, v => try t.matmul(v[0], v[1]) }? == .None
+    }
+}
+
+test "activations match PyTorch at NaN, infinities and large numbers" {
+    let names: [str; 10] = ["relu", "leaky_relu", "elu", "gelu", "gelu_tanh", "silu", "mish", "softplus", "tanh", "sigmoid"]
+    for name in names {
+        let kind = Activation.from_name(name) ?? .Identity
+        assert check_fixture("$name edges", 0.00001f32, 0.000001f32) { mut t, v => .Some(t.activate(v[0], kind)) }? == .None
+    }
+}
+
+test "softmax and cross_entropy match PyTorch on rows with NaN and infinities" {
+    assert check_fixture("softmax edges", 0.00001f32, 0.000001f32) { mut t, v => try t.softmax(v[0]) }? == .None
+    assert check_fixture("cross_entropy hidden row", 0.00001f32, 0.000001f32) { mut t, v => try t.cross_entropy(v[0], [1, 0]) }? == .None
+}
+
+test "add, sub and mul broadcast both ways as PyTorch does" {
+    for pair in ["[4] [3, 4]", "[3, 1] [1, 4]", "[2, 0] [1]", "[2, 1] [0]", "[] [2, 3]", "[2, 3] []", "[2, 1, 3] [4, 1]", "[1, 1] [2]", "[2, 3] [2, 1]"] {
+        assert check_fixture("add $pair", 0.00001f32, 0.000001f32) { mut t, v => try t.add(v[0], v[1]) }? == .None
+        assert check_fixture("sub $pair", 0.00001f32, 0.000001f32) { mut t, v => try t.sub(v[0], v[1]) }? == .None
+        assert check_fixture("mul $pair", 0.00001f32, 0.000001f32) { mut t, v => try t.mul(v[0], v[1]) }? == .None
+    }
+}
+
+test "matmul takes vectors and broadcasts batches as PyTorch does" {
+    for pair in ["[3] [3]", "[3] [3, 2]", "[2, 3] [3]", "[3] [2, 3, 2]", "[2, 2, 3] [3]", "[2, 3] [4, 3, 2]", "[2, 1, 2, 3] [3, 3, 2]", "[1, 2, 3] [4, 3, 2]", "[0, 2, 3] [1, 3, 2]", "[2, 0] [0, 3]", "[4, 2, 3] [1, 3, 2]"] {
+        assert check_fixture("matmul $pair", 0.00001f32, 0.000001f32) { mut t, v => try t.matmul(v[0], v[1]) }? == .None
+    }
+}
+
+test "shape operations count dimensions from the end, and take empty tensors" {
+    assert check_fixture("transpose -1 0", 0.0f32, 0.0f32) { mut t, v => try t.transpose(v[0], -1, 0) }? == .None
+    assert check_fixture("transpose 1 1", 0.0f32, 0.0f32) { mut t, v => try t.transpose(v[0], 1, 1) }? == .None
+    assert check_fixture("reshape 2 -1", 0.0f32, 0.0f32) { mut t, v => try t.reshape(v[0], [2, -1]) }? == .None
+    assert check_fixture("narrow -1", 0.0f32, 0.0f32) { mut t, v => try t.narrow(v[0], -1, -2, 1) }? == .None
+    assert check_fixture("cat empty", 0.0f32, 0.0f32) { mut t, v => try t.cat([v[0], v[1], v[2]], -1) }? == .None
+    assert check_fixture("cat only empty", 0.0f32, 0.0f32) { mut t, v => try t.cat([v[0], v[1]]) }? == .None
+    for dim in [0i64, 1, -1] {
+        assert check_fixture("softmax $dim", 0.00001f32, 0.000001f32) { mut t, v => try t.softmax(v[0], dim) }? == .None
+    }
+    assert check_fixture("softmax scalar", 0.00001f32, 0.000001f32) { mut t, v => try t.softmax(v[0], 0) }? == .None
+    assert check_fixture("softmax no columns", 0.0f32, 0.0f32) { mut t, v => try t.softmax(v[0]) }? == .None
+    assert check_fixture("softmax no rows", 0.0f32, 0.0f32) { mut t, v => try t.softmax(v[0], 0) }? == .None
+}
+
+test "sums and means over some dimensions match PyTorch" {
+    let cases: Vec<(str, Vec<i64>, bool)> = [("[0] false", [0], false), ("[1] true", [1], true), ("[-1] false", [-1], false), ("[0, 2] false", [0, 2], false), ("[2, 0] true", [2, 0], true), ("[0, 1, 2] true", [0, 1, 2], true), ("[] true", [], true), ("[] false", [], false)]
+    for c in cases {
+        assert check_fixture("sum ${c.0}", 0.00001f32, 0.000001f32) { mut t, v => try t.sum_dims(v[0], c.1, c.2) }? == .None
+        assert check_fixture("mean ${c.0}", 0.00001f32, 0.000001f32) { mut t, v => try t.mean_dims(v[0], c.1, c.2) }? == .None
+    }
+    assert check_fixture("sum of nothing", 0.0f32, 0.0f32) { mut t, v => try t.sum_dims(v[0], [1]) }? == .None
+    assert check_fixture("mean of nothing", 0.0f32, 0.0f32) { mut t, v => try t.mean_dims(v[0], [1]) }? == .None
+}
+
+test "cross_entropy matches PyTorch with every option" {
+    let y: Vec<u64> = [1, 0, 3, 1, 2]
+    let weight: Option<Vec<f32>> = .Some([0.5f32, 2.0f32, 0.0f32, 1.5f32])
+    let kinds: [(str, Reduction); 3] = [("mean", .Mean), ("sum", .Sum), ("none", .None)]
+    for k in kinds {
+        let base = CrossEntropyOptions { reduction: k.1 }
+        let cases: Vec<(str, Vec<u64>, CrossEntropyOptions)> = [
+            ("", y.clone(), base.clone())
+            (" ignore", y.clone(), CrossEntropyOptions { ignore_index: .Some(1), ..base.clone() })
+            (" weight", y.clone(), CrossEntropyOptions { weight: weight.clone(), ..base.clone() })
+            (" smooth", y.clone(), CrossEntropyOptions { label_smoothing: 0.2f32, ..base.clone() })
+            (" all", y.clone(), CrossEntropyOptions { weight: weight.clone(), ignore_index: .Some(1), label_smoothing: 0.2f32, ..base.clone() })
+            (" nothing", [1, 1], CrossEntropyOptions { ignore_index: .Some(1), ..base.clone() })
+            (" no rows", [], base.clone())
+            (" one row", [2], base.clone())
+            (" more dimensions", [0, 1, 2, 1], CrossEntropyOptions { weight: weight.clone(), ..base.clone() })
+            (" large", [0, 1], CrossEntropyOptions { label_smoothing: 0.2f32, ..base.clone() })
+            (" hidden", [0, 1], CrossEntropyOptions { label_smoothing: 0.2f32, ..base.clone() })
+            (" zero weights", [2, 2], CrossEntropyOptions { weight: weight.clone(), ..base.clone() })
+        ]
+        for c in cases {
+            assert check_fixture("cross_entropy ${k.0}${c.0}", 0.00001f32, 0.000001f32) { mut t, v => try t.cross_entropy(v[0], c.1, c.2) }? == .None
+        }
+    }
+}
+
+test "norms, softplus, dropout and linear products match PyTorch's arguments and defaults" {
+    assert check_fixture("layer_norm two dimensions", 0.0001f32, 0.00001f32) { mut t, v => try t.layer_norm(v[0], v[1], v[2]) }? == .None
+    assert check_fixture("rms_norm two dimensions", 0.0001f32, 0.00001f32) { mut t, v => try t.rms_norm(v[0], v[1]) }? == .None
+    assert check_fixture("layer_norm defaults", 0.0001f32, 0.0001f32) { mut t, v => try t.layer_norm(v[0], v[1], v[2]) }? == .None
+    assert check_fixture("rms_norm defaults", 0.0001f32, 0.0001f32) { mut t, v => try t.rms_norm(v[0], v[1]) }? == .None
+    let settings: [(str, f32, f32); 5] = [("1 20", 1.0f32, 20.0f32), ("2 20", 2.0f32, 20.0f32), ("0.5 5", 0.5f32, 5.0f32), ("3 1", 3.0f32, 1.0f32), ("-1 20", -1.0f32, 20.0f32)]
+    for s in settings {
+        assert check_fixture("softplus ${s.0}", 0.00001f32, 0.000001f32) { mut t, v => .Some(t.softplus(v[0], s.1, s.2)) }? == .None
+    }
+    assert check_fixture("linear one row", 0.00001f32, 0.000001f32) { mut t, v => linear(mut t, v) }? == .None
+    assert check_fixture("linear no inputs", 0.00001f32, 0.000001f32) { mut t, v => linear(mut t, v) }? == .None
+    let .Some(f) = pytorch_fixture("dropout 1") else { fail ShapeError.Invalid { op: "fixture", shape: [] } }
+    let p = Params.new()
+    let t = p.training_tape(1)
+    let x = t.leaf(Tensor.from_vec(f.shapes[0], f.inputs[0].clone())?)
+    let y = t.dropout(x, 1.0f32)?
+    assert first_difference("dropout", t.value(y).data, f.output, 0.0f32, 0.0f32) == .None
+}
+
+priv fn linear(mut t: Tape, v: [Var]) -> Option<Var> {
+    try {
+        let y = t.matmul_transposed(v[0], v[1])?
+        t.add(y, v[2])?
+    }
+}
+
+test "what PyTorch refuses is refused" {
+    let p = Params.new()
+    let t = p.tape()
+    let scalar = t.leaf(Tensor.zeros([]))
+    let two = t.leaf(Tensor.zeros([2]))
+    let four = t.leaf(Tensor.zeros([4]))
+    let empty = t.leaf(Tensor.zeros([2, 0]))
+    let wide = t.leaf(Tensor.zeros([2, 3]))
+    let three = t.leaf(Tensor.zeros([3]))
+    let batch = t.leaf(Tensor.zeros([2, 2, 3]))
+    let other = t.leaf(Tensor.zeros([3, 3, 2]))
+    let nothing = t.leaf(Tensor.zeros([0, 3]))
+    assert (try t.add(two, three)).is_err() && (try t.add(empty, two)).is_err()
+    assert (try t.matmul(scalar, two)).is_err() && (try t.matmul(batch, other)).is_err() && (try t.matmul(two, three)).is_err()
+    assert (try t.transpose(scalar, 0, -1)).is_ok() && (try t.transpose(scalar, 0, 1)).is_err() && (try t.transpose(two, -2, 0)).is_err()
+    assert (try t.reshape(four, [-1, -1])).is_err() && (try t.reshape(nothing, [0, -1])).is_err() && (try t.reshape(four, [-2, 2])).is_err() && (try t.reshape(four, [3, -1])).is_err()
+    assert (try t.reshape(nothing, [-1, 3])).is_ok()
+    assert (try t.sum_dims(wide, [0, -2])).is_err() && (try t.sum_dims(two, [1])).is_err() && (try t.sum_dims(scalar, [0])).is_ok()
+    assert (try t.softmax(two, 1)).is_err() && (try t.softmax(scalar, 1)).is_err()
+    assert (try t.narrow(three, 0, 3, 0)).is_ok() && (try t.narrow(three, 0, -4, 1)).is_err() && (try t.narrow(three, 0, -1, 2)).is_err() && (try t.narrow(scalar, 0, 0, 0)).is_err()
+    assert (try t.cat([scalar])).is_err() && (try t.cat([])).is_err() && (try t.cat([empty, wide])).is_err()
+    assert (try t.cross_entropy(wide, [0, 1], CrossEntropyOptions { label_smoothing: 1.5f32 })).is_err()
+    assert (try t.cross_entropy(wide, [0, 1], CrossEntropyOptions { weight: .Some([1.0f32]) })).is_err()
+    assert (try t.cross_entropy(wide, [0, 3])).is_err() && (try t.cross_entropy(wide, [0])).is_err() && (try t.cross_entropy(scalar, [0])).is_err()
+    assert (try t.layer_norm(wide, two, two)).is_err() && (try t.layer_norm(wide, scalar, scalar)).is_err() && (try t.rms_norm(wide, scalar)).is_err()
+    assert (try t.dropout(two, 1.1f32)).is_err() && (try t.dropout(two, std.f32.NAN)).is_err()
+}
+
+test "a lazy tape records the same shapes, also for a softplus threshold and an embedding with padding" {
+    let p = Params.new()
+    let t = p.graph(.None)
+    let a = t.leaf(Tensor.zeros([3, 1]))
+    let b = t.leaf(Tensor.zeros([2, 1, 4]))
+    let c = t.add(a, b)?
+    assert t.shape(c).to_vec() == [2, 3, 4]
+    let d = t.cross_entropy(c, [0, 1, 2, 0, 1, 2, 0, 1], CrossEntropyOptions { reduction: .None, label_smoothing: 0.1f32 })?
+    assert t.shape(d).to_vec() == [2, 4]
+    let soft = t.softplus(b, 2.0f32, 5.0f32)
+    assert t.shape(soft).to_vec() == [2, 1, 4]
+    let table = t.leaf(Tensor.zeros([3, 4]))
+    let rows = t.embedding(table, [2, 0, 2], .Some(2))?
+    assert t.shape(rows).to_vec() == [3, 4]
+    assert (try t.embedding(table, [0], .Some(3))).is_err()
+}

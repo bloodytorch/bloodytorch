@@ -1,0 +1,17 @@
+/// `torch.examples`: programs that use the library on the CPU.
+Package {
+    name: "torch.examples"
+    version: "0.1.0"
+    entry: "torch.examples.char_lm.main"
+    caps: [.Env, .Fs, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "torch", caps: [] }
+        Dep { name: "torch.data", caps: [.Scheduler] }
+        Dep { name: "torch.hub", caps: [.Fs] }
+        Dep { name: "torch.io", caps: [.Fs] }
+        Dep { name: "torch.nn", caps: [] }
+        Dep { name: "torch.models", caps: [] }
+        Dep { name: "torch.optim", caps: [] }
+        Dep { name: "torch.text", caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,42 @@
+namespace torch.text
+
+/// The words that `next_word` finds in `text`, joined by `|`.
+priv fn words(text: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let stop = next_word(text, at, text.len())
+        if at > 0 { out = "$out|" }
+        out = "$out${text[at..stop]}"
+        at = stop
+    }
+    out
+}
+
+test "text is split into words as GPT-2 does" {
+    assert words("Hello world, it's 42!") == "Hello| world|,| it|'s| 42|!"
+    assert words("a  b\n\nc  ") == "a| | b|\n|\n|c|  "
+    assert words("we'll'x \t y") == "we|'ll|'|x| \t| y"
+    // Letters of any script, a Roman numeral, a vowel sign (a mark, not a letter) and an emoji.
+    assert words("città Ⅻ क\u{93f} 😀!") == "città| Ⅻ| क|\u{93f}| 😀!"
+}
+
+/// A tokenizer whose vocabulary is every byte, `ab`, `abc` and a special token.
+priv fn tiny_tokenizer(splitter: str) -> Tokenizer fails { TokenizerError } {
+    let vocab = std.bytes.Bytes.new()
+    for b in 0..256 {
+        std.json.push_str(mut vocab, symbol_text(byte_symbol(b)))
+        vocab.push_str(":$b,")
+    }
+    let v = std.text.from_utf8_lossy(vocab.view_of())
+    Tokenizer.from_json(std.bytes.of_str("{\"normalizer\":null,\"added_tokens\":[{\"id\":258,\"content\":\"<end>\"}],\"pre_tokenizer\":$splitter,\"model\":{\"type\":\"BPE\",\"vocab\":{$v\"ab\":256,\"abc\":257},\"merges\":[\"a b\",[\"ab\",\"c\"]]}}"))?
+}
+
+test "merges, special tokens and decoding" {
+    let t = tiny_tokenizer("{\"type\":\"ByteLevel\",\"add_prefix_space\":false}")?
+    assert t.encode("abcab<end>b") == [257, 256, 258, 98]
+    let text = "abc è 😀 <end>\n12"
+    assert t.decode(t.encode(text)) == text
+    assert t.encode("") == []
+    assert (try tiny_tokenizer("{\"type\":\"Whitespace\"}")).is_err()
+}

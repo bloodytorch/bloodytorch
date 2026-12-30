@@ -1,0 +1,87 @@
+namespace torch.models
+
+/// After a 1 comes either 2 or 3, so a model must remember what came before it.
+priv fn sequence() -> (Vec<u64>, Vec<u64>) { ([0, 1, 2, 4, 1, 3, 0, 1], [1, 2, 4, 1, 3, 0, 1, 2]) }
+
+/// A small Llama-style model trained until it repeats `sequence()`.
+priv fn trained(mut p: torch.Params, tied: bool) -> LanguageModel<Decoder> fails { torch.ShapeError } {
+    let rng = std.rand.seeded(4)
+    let config = TransformerConfig { width: 32, heads: 2, layers: 1, context: 8, positions: .Rotary(10000.0f32), kv_heads: .Some(1), norm_kind: .Rms, gated: true, bias: false, activation: .Silu }
+    let body = Decoder.new(mut p, "decoder", config, mut rng)
+    let head: HeadKind = if tied { .Tied } else { .Separate(false) }
+    let model = LanguageModel.with_head<Decoder>(mut p, 5, 32, move body, head, mut rng)
+    let opt = torch.optim.Adam.new(p, torch.optim.AdamOptions { lr: 0.02f32 })
+    let (ids, targets) = sequence()
+    for _i in 0..60 { let _ = model.train_step(mut p, mut opt, ids, targets, 1, .Some(1.0f32))? }
+    model
+}
+
+/// The largest difference between the logits after the whole sequence, over the largest logit.
+priv fn logit_error(model: LanguageModel<Decoder>, p: torch.Params, q: torch.Params) -> f32 fails { torch.ShapeError } {
+    let (ids, _) = sequence()
+    let want = last_logits(model, p, ids)?
+    let got = last_logits(model, q, ids)?
+    let worst = 0.0f32
+    let top = 0.0f32
+    for i in 0..want.len() {
+        worst = std.f32.max(worst, (got[i] - want[i]).abs())
+        top = std.f32.max(top, want[i].abs())
+    }
+    worst / top
+}
+
+priv fn last_logits(model: LanguageModel<Decoder>, p: torch.Params, ids: [u64]) -> Vec<f32> fails { torch.ShapeError } {
+    let t = p.tape()
+    let cache = torch.Cache.new()
+    let out = model.next_logits(mut t, ids, mut cache)?
+    t.value(out).data.clone()
+}
+
+test "weights stored in half precision or 4 and 8 bits still generate the sequence" {
+    for tied in [false, true] {
+        let p = torch.Params.new()
+        let model = trained(mut p, tied)?
+        let (ids, _) = sequence()
+        let rng = std.rand.seeded(1)
+        for dtype in [torch.Dtype.F32, .F16, .BF16, .Q8_0, .Q4_0] {
+            let q = p.clone()
+            model.store_weights(mut q, dtype)?
+            if dtype != .F32 { assert q.memory() < p.memory() }
+            let allowed = if dtype == .Q4_0 { 0.1f32 } else if dtype == .Q8_0 { 0.03f32 } else { 0.01f32 }
+            assert logit_error(model, p, q)? <= allowed
+            let out: Vec<u64> = [0]
+            model.generate(q, mut out, 7, 8, 0.0f32, mut rng)?
+            assert out == ids
+            let cached: Vec<u64> = [0]
+            let half = torch.Cache.with_dtype(.BF16)
+            model.generate_with(q, mut cached, 7, 8, 0.0f32, mut rng, mut half)?
+            assert cached == ids
+            assert half.dtype() == .BF16 && half.memory() > 0
+        }
+    }
+}
+
+test "only the matrices of products are quantized, and the lookup-only table is not" {
+    let p = torch.Params.new()
+    let model = trained(mut p, false)?
+    model.store_weights(mut p, .Q8_0)?
+    for i in 0..p.len() {
+        let v = p.value(i)
+        let name = p.name(i)
+        if name == "embed.weight" || v.shape.len() == 1 { assert v.dtype == .F32 } else {
+            assert v.dtype == .Q8_0
+            // By rows, which hold the inputs of one output each.
+            assert !v.transposed
+        }
+    }
+}
+
+test "training quantized weights fails with ShapeError.Stored" {
+    let p = torch.Params.new()
+    let model = trained(mut p, true)?
+    model.store_weights(mut p, .Q4_0)?
+    let opt = torch.optim.Adam.new(p, torch.optim.AdamOptions { lr: 0.02f32 })
+    let (ids, targets) = sequence()
+    let result = try model.train_step(mut p, mut opt, ids, targets, 1, .None)
+    assert result is .Err(torch.ShapeError.Stored { dtype: .Q4_0, .. })
+}

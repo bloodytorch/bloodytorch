@@ -1,0 +1,495 @@
+/// Every operation and several whole models, compared with the CPU. These need an NVIDIA GPU.
+namespace torch.cuda
+
+/// Whether no element differs by more than `tolerance` times the largest one, or times 0.001 if
+/// they are all smaller: a gradient that should be 0 is only rounding noise.
+priv fn near(a: [f32], b: [f32], tolerance: f32) -> bool {
+    if a.len() != b.len() { return false }
+    let scale = 0.001f32
+    for x in b { scale = std.f32.max(scale, x.abs()) }
+    for i in 0..a.len() {
+        if !((a[i] - b[i]).abs() <= tolerance * scale) { return false }
+    }
+    true
+}
+
+priv fn random_params(shapes: [Vec<u64>]) -> torch.Params {
+    let p = torch.Params.new()
+    let rng = std.rand.seeded(11)
+    for i in 0..shapes.len() { let _ = p.add("p$i", torch.Tensor.randn(shapes[i], 1.0f32, mut rng)) }
+    p
+}
+
+/// `sum(build(..) * w)` for fixed random weights `w`, so that every output element matters.
+priv fn weighted(mut t: torch.Tape, count: u64, build: |mut torch.Tape, move Vec<torch.Var>| -> Result<torch.Var, torch.ShapeError>) -> torch.Var fails { torch.ShapeError } {
+    let out = build(mut t, [torch.Var { id: i } for i in 0..count])?
+    let rng = std.rand.seeded(12)
+    let w = t.leaf(torch.Tensor.randn(t.shape(out), 1.0f32, mut rng))
+    let y = t.mul(out, w)?
+    t.sum(y)
+}
+
+/// Whether the CPU and the GPU agree on `build`'s value and on the gradients of its inputs, which
+/// have `shapes`.
+priv fn agrees(shapes: [Vec<u64>], build: |mut torch.Tape, move Vec<torch.Var>| -> Result<torch.Var, torch.ShapeError>) -> bool needs { Cu } fails { CudaError, torch.ShapeError } {
+    let p = random_params(shapes)
+    let c = p.training_tape(5)
+    let loss = weighted(mut c, p.len(), build)?
+    c.backward(loss)?
+    let expected = c.value(loss).data[0]
+    let grads = torch.Tape.into_param_grads(move c)
+    let gpu = Gpu.open(p)?
+    let g = p.graph(.Some(5))
+    let gpu_loss = weighted(mut g, p.len(), build)?
+    let (value, gpu_grads) = gpu.gradients(g, gpu_loss)?
+    gpu.close()
+    // The sum can nearly cancel, so it is compared with the size of a typical sum.
+    let ok = (value - expected).abs() <= 0.0001f32 * (1.0f32 + expected.abs())
+    for i in 0..grads.len() { ok = ok && near(gpu_grads[i], grads[i], 0.0001f32) }
+    ok
+}
+
+test "arithmetic, with and without repeating" {
+    provide { Cu } {
+        assert agrees([[3, 5], [5], [3, 5]]) { mut t, move v =>
+            try {
+                let a = t.add(v[0], v[1])?
+                let b = t.sub(a, v[2])?
+                let c = t.mul(b, v[1])?
+                let d = t.sub(c, v[1])?
+                let e = t.mul(d, d)?
+                t.scale(e, 0.3f32)
+            }
+        }?
+    }
+}
+
+test "matrix products" {
+    provide { Cu } {
+        assert agrees([[2, 7, 19], [19, 23], [2, 23, 3]]) { mut t, move v =>
+            try {
+                let a = t.matmul(v[0], v[1])?
+                t.matmul(a, v[2])?
+            }
+        }?
+        assert agrees([[2, 7, 19], [23, 19]]) { mut t, move v => try t.matmul_transposed(v[0], v[1]) }?
+    }
+}
+
+test "moving elements around" {
+    provide { Cu } {
+        assert agrees([[2, 3, 4, 5], [2, 3, 2, 5]]) { mut t, move v =>
+            try {
+                let a = t.cat([v[0], v[1], v[0]], 2)?
+                let b = t.narrow(a, 2, 3, 5)?
+                let c = t.repeat_heads(b, 3)?
+                let d = t.transpose(c, 1, 3)?
+                let e = t.reshape(d, [10, 45])?
+                t.transpose(e, 0, 1)?
+            }
+        }?
+    }
+}
+
+test "every activation" {
+    provide { Cu } {
+        let kinds: Vec<torch.Activation> = [.Identity, .Relu, .LeakyRelu(0.1f32), .Elu(0.7f32), .Gelu, .GeluTanh, .Silu, .Mish, .Softplus, .SoftplusUpTo(0.5f32), .Tanh, .Sigmoid]
+        for k in kinds {
+            assert agrees([[9, 40]]) { mut t, move v =>
+                // Wide enough to reach where each function flattens out.
+                let wide = t.scale(v[0], 4.0f32)
+                .Ok(t.activate(wide, k))
+            }?
+        }
+    }
+}
+
+test "softmax and masks" {
+    provide { Cu } {
+        assert agrees([[2, 2, 3, 300]]) { mut t, move v =>
+            try {
+                let a = t.causal_mask(v[0])?
+                let b = t.softmax(a)?
+                let keep = [i % 7 != 0 for i in 0..3600]
+                let c = t.mask(v[0], move keep)?
+                let d = t.softmax(c)?
+                let e = t.top_k(v[0], 5)?
+                let f = t.softmax(e)?
+                let g = t.add(b, d)?
+                t.add(g, f)?
+            }
+        }?
+    }
+}
+
+/// Whether both have NaN and infinities in the same places, and are close elsewhere.
+priv fn same_edges(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] == b[i] || (a[i].is_nan() && b[i].is_nan()) { continue }
+        if !((a[i] - b[i]).abs() <= 0.00001f32 * (1.0f32 + b[i].abs())) { return false }
+    }
+    true
+}
+
+test "NaN, infinities and large numbers give what they give on the CPU" {
+    let (inf, nan) = (std.f32.INFINITY, std.f32.NAN)
+    let p = torch.Params.new()
+    let x = p.add("x", torch.Tensor.from_vec([6, 3], [0.0f32, -0.0, inf, -inf, 1.0, -inf, -inf, -inf, -inf, nan, 1.0, 2.0, nan, nan, nan, 10000.0, -10000.0, 60.0])?)
+    let kinds: Vec<torch.Activation> = [.Identity, .Relu, .LeakyRelu(0.1f32), .Elu(0.7f32), .Gelu, .GeluTanh, .Silu, .Mish, .Softplus, .SoftplusUpTo(0.5f32), .Tanh, .Sigmoid]
+    provide { Cu } {
+        let gpu = Gpu.open(p)?
+        let c = p.tape()
+        let t = p.graph(.None)
+        for k in kinds {
+            let want = c.activate(x, k)
+            let got = t.activate(x, k)
+            assert same_edges(gpu.evaluate(t, got)?, c.value(want).data)
+        }
+        let want = c.softmax(x)?
+        let got = t.softmax(x)?
+        assert same_edges(gpu.evaluate(t, got)?, c.value(want).data)
+        let want_loss = c.cross_entropy(x, [0, 1, 2, 0, 1, 2])?
+        let got_loss = t.cross_entropy(x, [0, 1, 2, 0, 1, 2])?
+        assert same_edges(gpu.evaluate(t, got_loss)?, c.value(want_loss).data)
+        gpu.close()
+    }
+}
+
+test "norms, rotary positions and dropout" {
+    provide { Cu } {
+        assert agrees([[3, 4, 270], [270], [270]]) { mut t, move v =>
+            try {
+                let a = t.layer_norm(v[0], v[1], v[2], 0.00001f32)?
+                let b = t.rms_norm(a, v[1], 0.00001f32)?
+                let c = t.rotary(b, 9, 10000.0f32)?
+                t.dropout(c, 0.3f32)?
+            }
+        }?
+    }
+}
+
+test "embedding, scatter and cross-entropy" {
+    provide { Cu } {
+        assert agrees([[7, 300]]) { mut t, move v =>
+            try {
+                let a = t.embedding(v[0], [6, 0, 3, 3, 0, 3])?
+                let b = t.scatter(a, [1, 1, 0, 3, 1, 2], 5)?
+                t.cross_entropy(b, [299, 7, 0, 7, 5], torch.CrossEntropyOptions { ignore_index: .Some(7) })?
+            }
+        }?
+    }
+}
+
+test "broadcasting, sums and means over dimensions, softmax over any dimension and empty tensors" {
+    provide { Cu } {
+        assert agrees([[2, 1, 3, 4], [5, 1, 4], [2, 5, 3, 4]]) { mut t, move v =>
+            try {
+                let a = t.add(v[0], v[1])?
+                let b = t.mul(a, v[2])?
+                let c = t.softmax(b, 1)?
+                let d = t.sum_dims(c, [0, -1], true)?
+                let e = t.mean_dims(b, [2])?
+                let f = t.narrow(e, -1, -3, 2)?
+                let part = t.narrow(v[1], 2, 1, 2)?
+                let turned = t.transpose(part, 0, 1)?
+                let g = t.sub(f, turned)?
+                let empty = t.narrow(b, 1, 2, 0)?
+                let h = t.cat([empty, b, empty], 1)?
+                let none = t.sum_dims(empty, [1], true)?
+                let i = t.add(h, none)?
+                let total = t.add(t.sum(d), t.sum(g))?
+                let j = t.sum(i)
+                t.add(total, j)?
+            }
+        }?
+    }
+}
+
+test "cross-entropy with class weights, label smoothing, ignored targets, each reduction and three dimensions" {
+    provide { Cu } {
+        for reduction in [torch.Reduction.Mean, .Sum, .None] {
+            assert agrees([[4, 5, 3]]) { mut t, move v =>
+                try {
+                    let options = torch.CrossEntropyOptions { weight: .Some([0.5f32, 1.0f32, 2.0f32, 0.0f32, 1.5f32]), ignore_index: .Some(2), reduction, label_smoothing: 0.1f32 }
+                    t.cross_entropy(v[0], [0, 1, 2, 4, 2, 2, 3, 0, 1, 4, 4, 2], options)?
+                }
+            }?
+        }
+    }
+}
+
+test "an embedding with padding_idx and softplus with a threshold" {
+    provide { Cu } {
+        assert agrees([[6, 300]]) { mut t, move v =>
+            try {
+                let a = t.embedding(v[0], [2, 0, 2, 5, 1, 2], .Some(2))?
+                let wide = t.scale(a, 2.0f32)
+                t.softplus(wide, 2.0f32, 1.5f32)
+            }
+        }?
+        // The row of the padding gets no gradient, on the GPU too.
+        let p = random_params([[3, 4]])
+        let gpu = Gpu.open(p)?
+        let g = p.graph(.None)
+        let rows = g.embedding(torch.Var { id: 0 }, [1, 0, 1], .Some(1))?
+        let loss = g.sum(rows)
+        let (_value, grads) = gpu.gradients(g, loss)?
+        gpu.close()
+        assert grads[0] == [1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+/// Whether the CPU and the GPU agree on the loss of `build`, and on every gradient of `p`.
+priv fn model_agrees(p: torch.Params, build: |mut torch.Tape| -> Result<torch.Var, torch.ShapeError>) -> bool needs { Cu } fails { CudaError, torch.ShapeError } {
+    let c = p.training_tape(5)
+    let loss = build(mut c)?
+    c.backward(loss)?
+    let expected = c.value(loss).data[0]
+    let grads = torch.Tape.into_param_grads(move c)
+    let gpu = Gpu.open(p)?
+    let g = p.graph(.Some(5))
+    let gpu_loss = build(mut g)?
+    let (value, gpu_grads) = gpu.gradients(g, gpu_loss)?
+    gpu.close()
+    let ok = (value - expected).abs() <= 0.0001f32 * (1.0f32 + expected.abs())
+    for i in 0..grads.len() { ok = ok && near(gpu_grads[i], grads[i], 0.0005f32) }
+    ok
+}
+
+test "RNN and LSTM agree with every option: layers, relu, no bias, batch first, dropout and both directions" {
+    provide { Cu } {
+        let all: Vec<torch.nn.RNNOptions> = [
+            torch.nn.RNNOptions {},
+            torch.nn.RNNOptions { nonlinearity: .Relu, bias: false },
+            torch.nn.RNNOptions { batch_first: true, bidirectional: true },
+            torch.nn.RNNOptions { dropout: 0.4f32, bidirectional: true },
+        ]
+        for o in all {
+            let rng = std.rand.seeded(4)
+            let p = torch.Params.new()
+            let x = p.add("x", torch.Tensor.randn([3, 2, 5], 1.0f32, mut rng))
+            let start = p.add("h0", torch.Tensor.randn([if o.bidirectional { 4 } else { 2 }, if o.batch_first { 3 } else { 2 }, 6], 1.0f32, mut rng))
+            let rnn = torch.nn.RNN.new(mut p, "rnn", 5, 6, 2, mut rng, o)
+            let lstm = torch.nn.LSTM.new(mut p, "lstm", 5, 6, 2, mut rng, torch.nn.LSTMOptions { bias: o.bias, batch_first: o.batch_first, dropout: o.dropout, bidirectional: o.bidirectional })
+            assert model_agrees(p) { mut t =>
+                try {
+                    let (out, last) = rnn.forward(mut t, x, .Some(start))?
+                    let (lout, (h, c)) = lstm.forward(mut t, x, .Some((start, start)))?
+                    let a = t.mul(out, out)?
+                    let b = t.mul(lout, out)?
+                    let total = t.add(t.sum(a), t.sum(b))?
+                    let ends = t.add(t.sum(last), t.sum(h))?
+                    let both = t.add(total, ends)?
+                    t.add(both, t.sum(c))?
+                }
+            }?
+        }
+    }
+}
+
+test "PyTorch's attention and Transformer agree, with dropout, every kind of mask and a sequence that is all padding" {
+    provide { Cu } {
+        let rng = std.rand.seeded(6)
+        let p = torch.Params.new()
+        let src = p.add("src", torch.Tensor.randn([3, 2, 8], 1.0f32, mut rng))
+        let tgt = p.add("tgt", torch.Tensor.randn([4, 2, 8], 1.0f32, mut rng))
+        let options = torch.nn.TransformerOptions { d_model: 8, nhead: 2, num_encoder_layers: 2, num_decoder_layers: 1, layer: torch.nn.TransformerLayerOptions { dim_feedforward: 12 } }
+        let model = torch.nn.Transformer.new(mut p, "t", mut rng, options)
+        let attn = torch.nn.MultiheadAttention.new(mut p, "a", 8, 4, mut rng, torch.nn.MultiheadAttentionOptions { kdim: .Some(8), vdim: .Some(8), dropout: 0.2f32 })
+        // The second source sequence is all padding, which the decoder must then read as zeros.
+        let padding: Vec<bool> = [false, false, true, true, true, true]
+        let hide: Vec<bool> = [false, true, false, false, false, false, false, false, false, false, true, true]
+        assert model_agrees(p) { mut t =>
+            try {
+                let causal = torch.nn.SequenceMasks { mask: .Add { values: torch.nn.Transformer.generate_square_subsequent_mask(4) } }
+                let out = model.forward(mut t, src, tgt, torch.nn.SequenceMasks { key_padding_mask: padding.clone() }, causal, torch.nn.SequenceMasks { key_padding_mask: padding.clone() })?
+                let call = torch.nn.AttentionOptions { attn_mask: .Hide { shape: [4, 3], hide: hide.clone() }, average_attn_weights: false }
+                let (read, weights) = attn.forward(mut t, out, src, src, call)?
+                let .Some(w) = weights else { fail torch.ShapeError.Invalid { op: "weights", shape: [] } }
+                let a = t.mul(read, read)?
+                t.add(t.sum(a), t.sum(t.mul(w, w)?))?
+            }
+        }?
+    }
+}
+
+test "PyTorch's Transformer and attention, with its weights, give its outputs and gradients on the GPU" {
+    let f = transformer_fixture()
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let model = torch.nn.Transformer.new(mut p, "t", mut rng, torch.nn.TransformerOptions { d_model: 8, nhead: 2, num_encoder_layers: 1, num_decoder_layers: 2, layer: torch.nn.TransformerLayerOptions { dim_feedforward: 12, dropout: 0.0f32 } })
+    let attn = torch.nn.MultiheadAttention.new(mut p, "a", 8, 4, mut rng)
+    assert [p.name(i).to_owned() for i in 0..p.len()] == f.names
+    for i in 0..p.len() { p.set(i, torch.Tensor.from_vec(f.shapes[i], f.values[i].clone())?)? }
+    let src = p.add("src", torch.Tensor.from_vec([3, 2, 8], f.src.clone())?)
+    let tgt = p.add("tgt", torch.Tensor.from_vec([4, 2, 8], f.tgt.clone())?)
+    provide { Cu } {
+        let gpu = Gpu.open(p)?
+        let g = p.graph(.None)
+        let padding = torch.nn.SequenceMasks { key_padding_mask: f.padding.clone() }
+        let causal = torch.nn.SequenceMasks { mask: .Add { values: torch.nn.Transformer.generate_square_subsequent_mask(4) } }
+        let out = model.forward(mut g, src, tgt, padding, causal, padding)?
+        let call = torch.nn.AttentionOptions { attn_mask: .Hide { shape: [4, 3], hide: f.hide.clone() }, average_attn_weights: false }
+        let (read, weights) = attn.forward(mut g, out, src, src, call)?
+        let .Some(w) = weights else { fail torch.ShapeError.Invalid { op: "weights", shape: [] } }
+        assert near(gpu.evaluate(g, read)?, f.read, 0.0001f32) && near(gpu.evaluate(g, w)?, f.weights, 0.0001f32)
+        let u0 = g.leaf(torch.Tensor.from_vec(g.shape(read), f.upstream[0].clone())?)
+        let u1 = g.leaf(torch.Tensor.from_vec(g.shape(w), f.upstream[1].clone())?)
+        let a = g.mul(read, u0)?
+        let b = g.mul(w, u1)?
+        let loss = g.add(g.sum(a), g.sum(b))?
+        let (_value, grads) = gpu.gradients(g, loss)?
+        gpu.close()
+        for i in 0..f.grads.len() { assert near(grads[i], f.grads[i], 0.0005f32) }
+    }
+}
+
+/// Whether ten training steps, and the text generated afterwards, are the same on both.
+priv fn trains_alike(c: torch.models.TransformerConfig, max_norm: Option<f32>) -> bool needs { Cu } fails { CudaError, torch.ShapeError } {
+    let rng = std.rand.seeded(3)
+    let p = torch.Params.new()
+    let body = torch.models.Decoder.new(mut p, "decoder", c, mut rng)
+    let m = torch.models.LanguageModel.new<torch.models.Decoder>(mut p, 13, c.width, move body, mut rng)
+    let ids = [i * i % 13 for i in 0..24]
+    let targets = [(i + 1) * (i + 1) % 13 for i in 0..24]
+    let gpu = Gpu.open(p)?
+    let q = p.clone()
+    let opt = torch.optim.Adam.new(p, torch.optim.AdamOptions { lr: 0.003f32 })
+    for _step in 0..10 {
+        let expected = m.train_step(mut p, mut opt, ids, targets, 2, max_norm)?
+        let t = q.graph(.Some(gpu.steps()))
+        let loss = m.loss(mut t, ids, targets, 2)?
+        if (gpu.train_step(t, loss, torch.optim.AdamOptions { lr: 0.003f32 }, max_norm)? - expected).abs() > 0.002f32 { return false }
+    }
+    let a: Vec<u64> = [1, 4]
+    let b: Vec<u64> = [1, 4]
+    m.generate(p, mut a, 20, c.context, 0.0f32, mut rng)?
+    gpu.generate(m, q, mut b, 20, c.context, 0.0f32, mut rng)?
+    gpu.download(mut q)?
+    gpu.close()
+    for i in 0..p.len() {
+        // The softmax cancels a bias on every key, so its gradient is noise, which Adam scales up.
+        if p.name(i).ends_with("attn.key.bias") { continue }
+        if !near(q.value(i).data, p.value(i).data, 0.01f32) { return false }
+    }
+    a == b
+}
+
+test "gpt-style and llama-style models train and generate as on the cpu" {
+    provide { Cu } {
+        let base = torch.models.TransformerConfig { width: 16, heads: 4, layers: 2, context: 12, dropout: 0.1f32 }
+        assert trains_alike(base, .None)?
+        assert trains_alike(base, .Some(0.1f32))?
+        assert trains_alike(torch.models.TransformerConfig { positions: .Rotary(10000.0f32), kv_heads: .Some(2), norm_kind: .Rms, gated: true, bias: false, activation: .Silu, ..base }, .Some(1.0f32))?
+    }
+}
+
+test "adam's options do what they do on the cpu" {
+    provide { Cu } {
+        let cases: Vec<torch.optim.AdamOptions> = [
+            torch.optim.AdamOptions { lr: 0.05f32, betas: (0.5, 0.9), eps: 0.1f32 }
+            torch.optim.AdamOptions { lr: 0.05f32, weight_decay: 0.1f32 }
+            torch.optim.AdamOptions { lr: 0.05f32, betas: (0.9, 0.9), amsgrad: true }
+            torch.optim.AdamOptions { lr: 0.05f32, maximize: true, amsgrad: true, weight_decay: 0.1f32 }
+        ]
+        for o in cases {
+            let p = random_params([[3, 5]])
+            let q = p.clone()
+            let gpu = Gpu.open(p)?
+            let opt = torch.optim.Adam.new(p, o)
+            // Large gradients first, so that amsgrad has a maximum to hold on to.
+            for by in [10.0f32, 1.0f32, 0.1f32, 0.01f32] {
+                let t = p.tape()
+                let squares = t.mul(torch.Var { id: 0 }, torch.Var { id: 0 })?
+                let loss = t.sum(t.scale(squares, by))
+                t.backward(loss)?
+                let grads = torch.Tape.into_param_grads(move t)
+                opt.step(mut p, grads)
+                let g = q.graph(.None)
+                let gsquares = g.mul(torch.Var { id: 0 }, torch.Var { id: 0 })?
+                let gloss = g.sum(g.scale(gsquares, by))
+                let _ = gpu.train_step(g, gloss, o, .None)?
+            }
+            gpu.download(mut q)?
+            gpu.close()
+            assert near(q.value(0).data, p.value(0).data, 0.00001f32)
+        }
+    }
+}
+
+test "a mixture of experts trains and generates as on the cpu" {
+    provide { Cu } {
+        // Without dropout: the CPU runs each expert on fewer rows, so it would drop other elements.
+        assert trains_alike(torch.models.TransformerConfig { width: 16, heads: 4, layers: 1, context: 12, experts: .Some(torch.models.Experts { count: 4, top_k: 2 }) }, .Some(1.0f32))?
+    }
+}
+
+test "parameters that the loss doesn't depend on have no gradient, and training leaves them alone" {
+    provide { Cu } {
+        let rng = std.rand.seeded(4)
+        let p = torch.Params.new()
+        let c = torch.models.TransformerConfig { width: 4, heads: 1, layers: 1, context: 4, inner: .Some(6) }
+        let m = torch.models.MoE.new(mut p, "moe", c, torch.models.Experts { count: 3, top_k: 1 }, mut rng)
+        let _ = p.add("unused", torch.Tensor.full([3], 1.0f32))
+        let q = p.clone()
+        let gpu = Gpu.open(p)?
+        let opt = torch.optim.Adam.new(p, torch.optim.AdamOptions { lr: 0.05f32 })
+        // One token chooses one expert each time, and not always the same one.
+        for step in 0..6 {
+            let x = torch.Tensor.randn([1, 4], 1.0f32, mut rng)
+            let t = p.tape()
+            let v = t.leaf(x.clone())
+            let y = m.forward(mut t, v)?
+            let loss = t.sum(y)
+            t.backward(loss)?
+            let grads = torch.Tape.into_param_grads(move t)
+            let g = q.graph(.None)
+            let gv = g.leaf(x.clone())
+            let gy = m.forward(mut g, gv)?
+            let gloss = g.sum(gy)
+            let (_value, found) = gpu.gradients(g, gloss)?
+            for i in 0..p.len() { assert near(found[i], grads[i], 0.001f32) }
+            opt.step(mut p, grads)
+            let _ = gpu.train_step(g, gloss, torch.optim.AdamOptions { lr: 0.05f32 }, .None)?
+            assert gpu.steps() == step + 1
+        }
+        gpu.download(mut q)?
+        gpu.close()
+        for i in 0..p.len() { assert near(q.value(i).data, p.value(i).data, 0.01f32) }
+        assert q.value(p.len() - 1).data == [1.0f32, 1.0f32, 1.0f32]
+    }
+}
+
+test "recurrent models and encoder-decoders agree" {
+    provide { Cu } {
+        let rng = std.rand.seeded(3)
+        let p = torch.Params.new()
+        let lstm = torch.nn.LSTM.new(mut p, "lstm", 8, 8, 2, mut rng)
+        let m = torch.models.LanguageModel.new<torch.nn.LSTM>(mut p, 5, 8, move lstm, mut rng)
+        let s = torch.models.Seq2Seq.new(mut p, "seq", 9, 9, 0, torch.models.TransformerConfig { width: 8, heads: 2, layers: 1, context: 6 }, mut rng)
+        let batch = torch.PairBatch { source: [3, 4, 5, 4, 0, 0], target_in: [1, 5, 4, 1, 3, 0], target_out: [5, 4, 2, 3, 2, 0], batch: 2 }
+        let c = p.tape()
+        let one = m.loss(mut c, [1, 2, 3, 4, 0, 1], [2, 3, 4, 0, 1, 2], 2)?
+        let two = s.loss(mut c, batch)?
+        let loss = c.add(one, two)?
+        c.backward(loss)?
+        let expected = torch.Tape.into_param_grads(move c)
+        let gpu = Gpu.open(p)?
+        let g = p.graph(.None)
+        let gone = m.loss(mut g, [1, 2, 3, 4, 0, 1], [2, 3, 4, 0, 1, 2], 2)?
+        let gtwo = s.loss(mut g, batch)?
+        let gloss = g.add(gone, gtwo)?
+        let (_value, grads) = gpu.gradients(g, gloss)?
+        gpu.close()
+        for i in 0..p.len() { assert near(grads[i], expected[i], 0.0005f32) }
+    }
+}
+
+test "a program the driver can't compile is reported" {
+    provide { Cu } {
+        let d = Device.open()?
+        assert (try load_program("nonsense")).is_err()
+        d.close()
+    }
+}

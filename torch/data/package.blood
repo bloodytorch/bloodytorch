@@ -1,0 +1,7 @@
+/// `torch.data`: seeded batches of token sequences, optionally prepared by other threads.
+Package {
+    name: "torch.data"
+    version: "0.1.0"
+    caps: [.Scheduler]
+    deps: [Dep { name: "torch", caps: [] }]
+}

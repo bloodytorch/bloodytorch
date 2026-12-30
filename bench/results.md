@@ -1,0 +1,302 @@
+# CPU speed: bloodytorch and PyTorch
+
+Measured with `torch/examples/bench.blood` and `bench/pytorch_bench.py`, which time the same
+products and the same model. Each figure is a median. Matrix products run at least 10 times, and
+as many more as fit in one second; training steps run 10 times. Two warm-up runs come first and
+aren't counted. GFLOPS is `2 m n k batch / time`.
+
+## Machine and builds
+
+- 13th Gen Intel Core i5-13420H: 4 performance and 4 efficiency cores, 12 threads. AVX2, FMA
+  and F16C; no AVX-512. WSL2 on Windows, so the host can steal time.
+- Blood 0.0.25, `blood build --release` (`-O3`, CPU `x86-64-v3`). Blood keeps overflow and
+  bounds checks in release builds.
+- PyTorch 2.6.0+cu124 from conda, with MKL 2024.2 and AVX2 kernels, run with
+  `torch.set_num_threads(n)`.
+- Baseline: the version of 28 December 2026, before the blocked kernel. "Blocked": the 6x16 packed kernel (`torch/gemm.blood`).
+
+## Repeatability
+
+Pinned to one core (`taskset -c 2`), two runs of each program agree within 5% on 22 of 25
+products. The exceptions: square 2048 on the baseline (+18%, at 2.4 s per run only 12 runs fit),
+`w64-mix` blocked (15%), and `w512-ff-up` baseline (10%). Unpinned, runs differed by up to 45%.
+Whole training steps are noisier: the same step varied by up to 75% between runs, so they are
+measured interleaved, 3 rounds, and every round is listed.
+
+## Matrix products, one thread
+
+Microseconds, and GFLOPS for the blocked kernel and PyTorch. Pinned to one core.
+
+| Product (batch x m x k x n) | Baseline us | Blocked us | Speedup | Blocked GFLOPS | PyTorch GFLOPS |
+|---|---:|---:|---:|---:|---:|
+| square 16 | 0.8 | 0.9 | 0.89 | 8.9 | 3.4 |
+| square 64 | 34.0 | 14.2 | 2.39 | 36.8 | 68.2 |
+| square 128 | 210 | 76.9 | 2.76 | 54.5 | 86.6 |
+| square 256 | 1516 | 533 | 2.84 | 62.9 | 88.9 |
+| square 512 | 12441 | 3565 | 3.49 | 75.2 | 91.1 |
+| square 1024 | 133335 | 29396 | 4.54 | 73.0 | 82.4 |
+| square 2048 | 2219232 | 253638 | 8.75 | 67.7 | 88.6 |
+| w64 qkv 512x64x64 | 287 | 107 | 2.70 | 39.2 | 92.9 |
+| w64 ff-up 512x64x256 | 812 | 267 | 3.06 | 62.7 | 92.9 |
+| w64 ff-down 512x256x64 | 1085 | 426 | 2.57 | 39.3 | 91.4 |
+| w64 head 512x64x1000 | 2968 | 909 | 3.34 | 72.0 | 93.7 |
+| w64 scores 16x64x32x64 | 249 | 135 | 1.91 | 30.9 | 41.6 |
+| w64 mix 16x64x64x32 | 336 | 176 | 1.90 | 20.2 | 61.6 |
+| w256 qkv 512x256x256 | 3008 | 994 | 3.03 | 67.5 | 84.2 |
+| w256 ff-up 512x256x1024 | 11975 | 3519 | 3.40 | 75.0 | 88.9 |
+| w256 ff-down 512x1024x256 | 12666 | 3927 | 3.23 | 65.8 | 87.4 |
+| w256 head 512x256x1000 | 11398 | 3457 | 3.30 | 75.0 | 92.9 |
+| w256 scores 64x64x32x64 | 1040 | 606 | 1.72 | 27.6 | 83.3 |
+| w256 mix 64x64x64x32 | 1127 | 762 | 1.48 | 22.0 | 88.6 |
+| w512 qkv 512x512x512 | 12379 | 3544 | 3.49 | 75.7 | 86.3 |
+| w512 ff-up 512x512x2048 | 67403 | 14601 | 4.62 | 71.8 | 79.8 |
+| w512 ff-down 512x2048x512 | 63316 | 14476 | 4.37 | 74.1 | 84.7 |
+| w512 head 512x512x1000 | 28939 | 6838 | 4.23 | 76.6 | 92.4 |
+| w512 scores 128x64x32x64 | 2123 | 1248 | 1.70 | 26.8 | 83.2 |
+| w512 mix 128x64x64x32 | 2282 | 1510 | 1.51 | 22.2 | 73.6 |
+
+On one thread the blocked kernel reaches 80 to 90% of PyTorch on large products. It is weakest on
+the small batched products of attention (`scores`, `mix`), at about a third of PyTorch.
+
+## PyTorch with more threads
+
+GFLOPS, unpinned. PyTorch defaults to 6 threads here; 12 is slower, because half of them are
+hyperthreads or efficiency cores.
+
+| Product | 1 thread | 6 threads | 12 threads |
+|---|---:|---:|---:|
+| square 512 | 60 | 60 | 118 |
+| square 1024 | 89 | 282 | 229 |
+| square 2048 | 85 | 298 | 186 |
+| w512 ff-up | 83 | 278 | 108 |
+| w512 scores | 79 | 220 | 17 |
+
+## Training steps
+
+GPT-style model, batch 8 of 64 tokens, vocabulary 1000, dropout 0.1, Adam with gradient
+clipping. Parameter counts are identical in both libraries: 233,192, 3,688,936 and 19,973,096.
+Milliseconds per step.
+
+Each round runs the baseline, then the blocked kernel, then PyTorch on one thread. Unpinned.
+
+| Model | Baseline, rounds 1 and 2 | Blocked, rounds 1 and 2 | PyTorch, 1 thread |
+|---|---:|---:|---:|
+| width 64, 2 layers | 81.6, 97.0 | 66.5, 73.0 | 28.7 |
+| width 256, 4 layers | 1549, 1160 | 656, 842 | 270 |
+| width 512, 6 layers | 6341, 6842 | 2554, 2648 | 1110 |
+
+Between rounds, the blocked kernel makes a step 1.1 to 2.7 times faster, more for larger
+models. PyTorch on one thread is still 2.3 to 2.4 times faster than that. Where the rest of
+the time goes is in the profile below. The blocked kernel changes
+the losses only in the last digits (0.70651335 against 0.70651305 at width 256), from adding in
+another order.
+
+PyTorch with 6 threads takes 15.2, 84.5 and 370 ms.
+
+## Repeatability, with alternating builds
+
+`bench/compare.py` runs the old build, the new build and PyTorch one after another, for 3
+rounds, pinned to CPU 4. Each case's line shows the fastest run, the median, the 10th-to-90th
+percentile spread, and how much the rounds' minimums and medians differ.
+
+- Matrix products from size 64 up: the new kernel's minimum repeats within 5% in all 24 cases,
+  and PyTorch's in all but square 64. The old kernel's minimum misses 5% on five of 24: square
+  512 (5.3%), 1024 (14%) and 2048 (22%, where only 12 runs fit), and the w512 feed-forward
+  products (6.6% and 8.2%). The new kernel's median repeats within 5% in 17 of 25 cases. Size
+  16 is too short to time: its minimum varies 36 to 75%.
+- Training steps don't reach 5%. Between rounds, the minimum varies 6 to 26% for Blood and 23 to
+  116% for PyTorch, and the median varies by more.
+- Why: this is WSL2. Linux pinning holds a program to one virtual CPU, but Windows decides which
+  physical core runs that virtual CPU, and for how long. The fastest run of a 512 product is
+  2.8 ms on every one of the 12 virtual CPUs. The median varies 2.9 to 4.4 ms between them, and
+  differs again from one run to the next. A training step lasts 60 ms to 6 s, so few steps
+  escape being interrupted. In 150 PyTorch steps of the smallest model, 54% ran within 25% of the
+  fastest and the rest up to twice as long.
+- So: compare products by their minimum, and treat differences in whole steps below about 25%
+  as noise. For better numbers, run on Linux directly, or close other Windows programs and set
+  the Windows power mode to best performance.
+
+## Profile of one training step (new kernel, one thread)
+
+Blood has no sampling profiler on this machine: `blood profile --sample` needs `perf` or a
+`libprof.so` built from Blood's sources. So an instrumented copy of the library times every
+operation's forward and backward computation, the zeroing of gradients, and the optimizer.
+The rest of each step is autograd overhead. The copy is not committed. PyTorch's numbers come
+from `torch.profiler` (`bench/pytorch_profile.py`), which slows a step by 10 to 20%. Both are
+the mean of 10 (Blood) or 5 (PyTorch) steps, in milliseconds per step.
+
+| | w64 Blood | w64 PyTorch | w256 Blood | w256 PyTorch | w512 Blood | w512 PyTorch |
+|---|---:|---:|---:|---:|---:|---:|
+| Step | 84.4 | 33.2 | 746 | 266 | 2640 | 1364 |
+| Large matrix products | 14.9 | 8.8 | 245 | 151 | 1154 | 911 |
+| Small batched products (attention) | 3.1 | 1.0 | 35.0 | 8.0 | 100 | 24.5 |
+| Softmax, exp, activations, loss | 41.9 | 4.6 | 216 | 17.3 | 573 | 72.3 |
+| Other elementwise (norms, add, mul, dropout, embedding) | 18.6 | 5.0 | 152 | 29.5 | 422 | 79.1 |
+| Allocation and copies | 3.0 | 2.8 | 38.8 | 14.9 | 108 | 34.1 |
+| Autograd and framework overhead | 0.2 | 8.1 | 6.0 | 22.1 | 15.8 | 46.4 |
+| Optimizer (clipping and Adam) | 2.4 | 2.9 | 50.7 | 22.6 | 256 | 196 |
+
+- In Blood, "allocation and copies" is the transposes, reshapes, slices and head repeats, plus
+  zeroing the gradients. Allocating each operation's output is counted in that operation. From
+  `blood profile --alloc`, a step of w256 allocates 328 MiB in 6,400 allocations. 117 MiB of
+  that is gradients, whose zeroing takes 9.7 ms. At the same rate, the remaining 211 MiB would
+  take about 16 ms, or 2% of the step.
+- In Blood, the large products take 17 to 44% of the step, and backward takes twice as long as
+  forward. GELU alone takes 18 to 24%: 573 ms of the w512 step is GELU and loss, against 72 ms
+  in PyTorch. At w64, the cross-entropy over 1,000 words adds 23%. Attention's softmax takes
+  about 3%.
+- PyTorch spends more in autograd and Python overhead (24% at w64), and Blood almost none.
+
+## Small-product cutoff
+
+The cutoff counts one matrix: `m * k * n` of a single matrix, below 32768. A batched product
+loops over its matrices, and each one is judged alone. Every product of training's attention is
+a 64x32x64 or 64x64x32 matrix (131,072), so all of them go to the blocked kernel, forward and
+both gradients. Generating with a cache multiplies a single query row (1x32x64, 2,048), which
+stays on the small loops.
+
+Measured with both paths on the same shape, in the instrumented copy: time on the small loops
+divided by time on the blocked kernel. Above 1, the blocked kernel is faster. Each call includes
+the blocked kernel's packing and its buffer allocation. Two runs agreed within 0.1 in all but one
+case.
+
+| Shape (m x k x n) | m k n | forward | grad-left | grad-right | path now |
+|---|---:|---:|---:|---:|---|
+| 4 x 4 x 4 | 64 | 0.39 | 0.34 | 0.53 | small |
+| 8 x 8 x 8 | 512 | 0.32 | 0.46 | 0.45 | small |
+| 12 x 12 x 12 | 1,728 | 1.07 | 1.10 | 1.06 | small |
+| 16 x 16 x 16 | 4,096 | 1.32 | 0.87 | 1.79 / 1.20 | small |
+| 20 x 20 x 20 | 8,000 | 1.34 | 1.08 | 1.25 | small |
+| 24 x 24 x 24 | 13,824 | 0.91 | 0.83 | 0.99 | small |
+| 28 x 28 x 28 | 21,952 | 1.40 | 1.24 | 1.41 | small |
+| 32 x 32 x 32 | 32,768 | 1.36 | 1.02 | 1.45 | blocked |
+| 64 x 64 x 64 | 262,144 | 2.16 | 1.42 | 2.00 | blocked |
+| 128 x 128 x 128 | 2,097,152 | 2.76 | 1.80 | 2.61 | blocked |
+| attention scores 64 x 32 x 64 | 131,072 | 2.00 | 1.06 | 1.79 | blocked |
+| attention mix 64 x 64 x 32 | 131,072 | 1.67 | 1.81 | 1.78 | blocked |
+| generating, scores 1 x 32 x 64 | 2,048 | 0.19 | 0.06 | 0.36 | small |
+| generating, mix 1 x 64 x 32 | 2,048 | 0.22 | 0.08 | 0.44 | small |
+| 64 x 8 x 64 | 32,768 | 1.67 | 0.38 | 1.21 | blocked |
+| 8 x 64 x 64 | 32,768 | 1.02 | 0.40 | 1.54 | blocked |
+| 64 x 64 x 8 | 32,768 | 1.18 | 4.58 | 1.23 | blocked |
+| 16 x 32 x 64 | 32,768 | 1.43 | 0.58 | 1.65 | blocked |
+| 128 x 16 x 32 | 65,536 | 1.96 | 0.98 | 1.63 | blocked |
+
+- The size alone doesn't decide it. On square shapes the blocked kernel already wins from 12
+  up, except at 24, where 24 columns fill one and a half panels of 16. But at the current
+  cutoff it loses `grad-left` by 2 to 2.6 times when the output has few columns (8 x 64 x 64,
+  64 x 8 x 64). That gradient packs the transpose of B one value at a time.
+- Attention's products are on the right path today: blocked is 1.06 to 2.0 times faster.
+
+## Elementwise operations 8 at a time
+
+`torch/lanes.blood` computes `exp`, `tanh`, `erfc` and the logistic function 8 lanes at a time,
+with polynomials: within 4 ulps of `std` for `exp` and `tanh`, and 4e-7 for `erfc`. Activations
+and their slopes, softmax, the cross-entropy loss, the sums of LayerNorm, and add, sub, mul and
+scale with their gradients all go through it. Every PyTorch fixture still passes at rtol 1e-5
+and atol 1e-6.
+
+From `bench/compare.py`, 3 rounds, pinned to CPU 4. "Old" is the version of 29 December 2026
+before the 8-lane math, with only the new `bench.blood`. Microseconds for the `ops` cases, which run forward and then backward
+through the sum of the output on 512 rows. Milliseconds for training steps, as in the table above.
+
+| Case | Old min | New min | PyTorch min | Old median | New median | PyTorch median |
+|---|---:|---:|---:|---:|---:|---:|
+| op gelu 512x1024 (us) | 29984 | 3532 | 1266 | 39562 | 4984 | 3094 |
+| op softmax 512x1024 (us) | 11725 | 4031 | 977 | 16228 | 5459 | 2063 |
+| op add-row 512x1024 (us) | 4842 | 2434 | 481 | 6266 | 3762 | 985 |
+| op cross-entropy 512x1000 (us) | 11816 | 1077 | 1117 | 14981 | 1549 | 1950 |
+| train w64-l2 (ms) | 53.7 | 22.3 | 17.1 | 58.5 | 25.8 | 19.6 |
+| train w256-l4 (ms) | 475 | 328 | 181 | 519 | 363 | 217 |
+| train w512-l6 (ms) | 1925 | 1388 | 840 | 2299 | 1518 | 949 |
+
+- At their fastest runs, GELU is 8.5 times faster, softmax 2.9, add-row 2.0 and cross-entropy 11.
+  Cross-entropy is now as fast as PyTorch's.
+- A training step is 1.4 to 2.4 times faster. PyTorch on one thread now takes 1.3 to 1.8 times
+  less, down from 2.3 to 3.1 for the old build in the same rounds. Rounds varied by 10 to 43%,
+  so treat these figures as rough.
+- The losses change in the last digits only: 0.7065133 against 0.7065135 at w256.
+  `char_lm transformer --steps 100` prints the same text, with losses that agree to 7 digits.
+- Still behind PyTorch here: GELU (2.8 times), softmax (4.1) and add-row (5.1). These cases still
+  include a scalar `sum` backward and fresh, zeroed outputs; neither is measured apart yet.
+
+## The work around the matrix products
+
+The next round, measured against the 8-lane build above, both on 29 December 2026:
+
+- LayerNorm and RmsNorm, forward and backward, softmax's gradient, `sum`, and dropout run 8 at a
+  time. Dropout hashes 8 indices at once on `simd<u32, 8>`, and keeps exactly the elements it
+  kept before.
+- The causal mask works a row at a time, with no division per element.
+- Transpose, slice, concat, embedding and repeated heads copy whole runs.
+- Adam and gradient clipping run 8 at a time, with every parameter bit for bit as before.
+- Each matrix-product node packs into one set of buffers for its whole batch, instead of
+  allocating three per matrix. A transposed operand is packed in the order it is stored in.
+- Adding the softmax straight into the cross-entropy gradient, without copying each row, measured
+  slower (1476 against 1272 us at the median), so that gradient is as it was.
+
+Training steps from `bench/compare.py`, 5 rounds, pinned to CPU 4, in milliseconds:
+
+| Case | Before min | After min | PyTorch min | Before median | After median | PyTorch median |
+|---|---:|---:|---:|---:|---:|---:|
+| train w64-l2 | 23.0 | 17.0 | 15.7 | 25.1 | 20.1 | 21.6 |
+| train w256-l4 | 339 | 292 | 174 | 428 | 339 | 200 |
+| train w512-l6 | 1392 | 1208 | 818 | 1529 | 1471 | 955 |
+
+The `ops` cases, 3 rounds, in microseconds: GELU went from 3792 to 1922 at the minimum (PyTorch
+1295), softmax from 4027 to 1390 (1021) and add-row from 2431 to 856 (520). These now include the
+8-lane `sum` backward.
+
+The profile, made the same way as the one above, in milliseconds per step (the mean of 10):
+
+| | w256 before | w256 after | w512 before | w512 after |
+|---|---:|---:|---:|---:|
+| Step | 370 | 319 | 1776 | 1455 |
+| `MatmulT` (`Linear`), forward and backward | 183 | 175 | 1067 | 970 |
+| `Matmul` (attention) | 26.6 | 23.2 | 98.0 | 79.5 |
+| Add | 24.8 | 24.8 | 110 | 85.9 |
+| Activations | 14.0 | 14.2 | 49.6 | 44.9 |
+| Transpose | 13.5 | 11.8 | 54.0 | 42.8 |
+| Dropout | 20.3 | 9.1 | 71.7 | 31.9 |
+| Reshape | 8.5 | 8.5 | 34.2 | 29.4 |
+| Softmax | 8.4 | 6.0 | 30.9 | 21.0 |
+| LayerNorm | 15.0 | 6.0 | 47.6 | 19.5 |
+| Causal mask | 11.1 | 4.8 | 38.2 | 17.6 |
+| Zeroing gradients | 7.9 | 8.3 | 15.7 | 13.4 |
+| Clipping | 9.5 | 2.3 | 52.0 | 14.5 |
+| Adam | 15.0 | 13.0 | 74.0 | 52.4 |
+| Everything else | 12.5 | 12.3 | 33.2 | 32.5 |
+
+- At the minimum, PyTorch on one thread now takes 1.1 to 1.7 times less per step, against 1.5
+  to 2.0 times less for the build before.
+- `Linear` layers use `MatmulT`, which multiplies by a transposed weight, and that is now 55 to
+  67% of a step. It ran at about 55 GFLOPS before this round, against 74 and 88 for the plain
+  square products of 256 and 512 in this build. So the large products are close to PyTorch's
+  speed only in the plain layout.
+  Its time fell 4 to 9% with this round, from the packing changes. Closing the rest needs work
+  in `torch/gemm.blood` (packing a transposed operand straight into a tile), or storing the
+  weights the other way round, which would change the layout of saved files and of the weights
+  taken from PyTorch.
+- The losses change in the last digits only: 0.70651346 against 0.7065133 at w256, and
+  0.075649604 against 0.075649545 at w512. `char_lm transformer --steps 100` prints the same
+  text, and its last loss is 0.32101494 against 0.3210149.
+- Rounds varied by up to 68% between runs at the minimum, so treat single figures as rough. The
+  medians move the same way as the profile, by less at w512 (4% against 18%).
+
+## Before and after the 8-lane work
+
+The version of 29 December 2026 before any 8-lane work, against the same version with all of it.
+From `bench/compare.py --rounds 5 --cpu 4`, which alternates the two builds, in milliseconds:
+
+| Case | Before min | After min | Faster by | Before median | After median | Faster by |
+|---|---:|---:|---:|---:|---:|---:|
+| train w64-l2 | 53.3 | 16.9 | 68% | 57.1 | 19.7 | 66% |
+| train w256-l4 | 480 | 283 | 41% | 531 | 308 | 42% |
+| train w512-l6 | 1924 | 1251 | 35% | 2045 | 1375 | 33% |
+
+"Faster by" is the time saved as a share of the time before. The losses after 12 steps agree to
+6 or 7 digits: 5.9381046 against 5.938104 at w64, 0.7065135 against 0.70651346 at w256, and
+0.07564946 against 0.075649604 at w512.
+
+Of that, the second round alone (the table in the section above)
+saved 26% at w64, 14% at w256 and 13% at w512 at the minimum, and 20%, 21% and 4% at the median.

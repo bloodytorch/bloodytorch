@@ -1,0 +1,296 @@
+namespace torch
+
+/// `sum(f(inputs) * weights)` for fixed, uneven weights, so errors can't cancel out.
+priv fn weighted(mut t: Tape, inputs: [Tensor], f: (mut Tape, move Vec<Var>) -> Result<Var, ShapeError> from {}) -> Var fails { ShapeError } {
+    let vars: Vec<Var> = []
+    for x in inputs { vars.push(t.leaf(x.clone())) }
+    let out = f(mut t, move vars)?
+    let rng = std.rand.seeded(99)
+    let w = t.leaf(Tensor.randn(t.value(out).shape.clone(), 1.0f32, mut rng))
+    let scaled = t.mul(out, w)?
+    t.sum(scaled)
+}
+
+/// Whether `backward` agrees with central differences for every element of every input.
+priv fn grads_ok(inputs: [Tensor], f: (mut Tape, move Vec<Var>) -> Result<Var, ShapeError> from {}) -> bool fails { ShapeError } {
+    let t = Tape.new()
+    let loss = weighted(mut t, inputs, f)?
+    t.backward(loss)?
+    let h = 0.01f32
+    let moved = inputs.to_vec()
+    for k in 0..inputs.len() {
+        for i in 0..inputs[k].data.len() {
+            let x = inputs[k].data[i]
+            moved[k].data[i] = x + h
+            let hi_tape = Tape.new()
+            let hi_var = weighted(mut hi_tape, moved, f)?
+            moved[k].data[i] = x - h
+            let lo_tape = Tape.new()
+            let lo_var = weighted(mut lo_tape, moved, f)?
+            moved[k].data[i] = x
+            let want = (hi_tape.value(hi_var).data[0] - lo_tape.value(lo_var).data[0]) / (2.0f32 * h)
+            let got = t.grad(Var { id: k })[i]
+            if !((got - want).abs() <= 0.005f32 * (1.0f32 + want.abs())) { return false }
+        }
+    }
+    true
+}
+
+priv fn rand_inputs(shapes: [Vec<u64>]) -> Vec<Tensor> {
+    let rng = std.rand.seeded(7)
+    [Tensor.randn(s, 1.0f32, mut rng) for s in shapes]
+}
+
+test "gradients of add, sub, mul and scale" {
+    let same = rand_inputs([[2, 3], [2, 3]])
+    let suffix = rand_inputs([[2, 2, 3], [3]])
+    assert grads_ok(same) { mut t, move v => try t.add(v[0], v[1]) }?
+    assert grads_ok(suffix) { mut t, move v => try t.add(v[0], v[1]) }?
+    assert grads_ok(same) { mut t, move v => try t.sub(v[0], v[1]) }?
+    assert grads_ok(suffix) { mut t, move v => try t.sub(v[0], v[1]) }?
+    assert grads_ok(same) { mut t, move v => try t.mul(v[0], v[1]) }?
+    assert grads_ok(suffix) { mut t, move v => try t.mul(v[0], v[1]) }?
+    assert grads_ok([same[0].clone()]) { mut t, move v => try t.mul(v[0], v[0]) }?
+    assert grads_ok([same[0].clone()]) { mut t, move v => .Ok(t.scale(v[0], -2.5f32)) }?
+}
+
+test "gradients of matmul: 2-D, shared right side and batched" {
+    assert grads_ok(rand_inputs([[2, 3], [3, 9]])) { mut t, move v => try t.matmul(v[0], v[1]) }?
+    assert grads_ok(rand_inputs([[2, 2, 3], [3, 2]])) { mut t, move v => try t.matmul(v[0], v[1]) }?
+    assert grads_ok(rand_inputs([[2, 2, 2, 3], [2, 2, 3, 2]])) { mut t, move v => try t.matmul(v[0], v[1]) }?
+}
+
+test "gradients of transpose, reshape, narrow and cat" {
+    let x = rand_inputs([[2, 3, 2, 2]])
+    assert grads_ok(x) { mut t, move v => try t.transpose(v[0], 1, 2) }?
+    assert grads_ok(x) { mut t, move v => try t.transpose(v[0], 3, 0) }?
+    assert grads_ok(x) { mut t, move v => try t.reshape(v[0], [4, 6]) }?
+    assert grads_ok(x) { mut t, move v => try t.narrow(v[0], 1, 1, 2) }?
+    assert grads_ok(rand_inputs([[2, 1, 2], [2, 3, 2]])) { mut t, move v => try t.cat([v[0], v[1], v[0]], 1) }?
+}
+
+test "gradients of sum, mean, tanh, sigmoid and relu" {
+    let x = rand_inputs([[3, 4]])
+    assert grads_ok(x) { mut t, move v => .Ok(t.sum(v[0])) }?
+    assert grads_ok(x) { mut t, move v => .Ok(t.mean(v[0])) }?
+    assert grads_ok(x) { mut t, move v => .Ok(t.tanh(v[0])) }?
+    assert grads_ok(x) { mut t, move v => .Ok(t.sigmoid(v[0])) }?
+    // Away from the kink at 0, where a central difference isn't the gradient.
+    assert grads_ok([Tensor.from_vec([4], [-2.0f32, -0.5f32, 0.5f32, 2.0f32])?]) { mut t, move v => .Ok(t.relu(v[0])) }?
+}
+
+test "gradients of softmax, causal mask, layer norm, embedding and cross-entropy" {
+    assert grads_ok(rand_inputs([[3, 4]])) { mut t, move v => try t.softmax(v[0]) }?
+    assert grads_ok(rand_inputs([[2, 3, 3]])) { mut t, move v =>
+        try {
+            let masked = t.causal_mask(v[0])?
+            t.softmax(masked)?
+        }
+    }?
+    assert grads_ok(rand_inputs([[3, 4], [4], [4]])) { mut t, move v => try t.layer_norm(v[0], v[1], v[2], 0.00001f32) }?
+    assert grads_ok(rand_inputs([[4, 3]])) { mut t, move v => try t.embedding(v[0], [2, 0, 2]) }?
+    assert grads_ok(rand_inputs([[3, 4]])) { mut t, move v => try t.cross_entropy(v[0], [1, 3, 0]) }?
+}
+
+test "gradients of every activation" {
+    let kinds: Vec<Activation> = [.Identity, .Relu, .LeakyRelu(0.1f32), .Elu(0.7f32), .Gelu, .GeluTanh, .Silu, .Mish, .Softplus, .SoftplusUpTo(0.5f32), .Tanh, .Sigmoid]
+    // Away from 0, where some have a kink.
+    let x = [Tensor.from_vec([6], [-3.0f32, -1.2f32, -0.3f32, 0.3f32, 1.2f32, 3.0f32])?]
+    for k in kinds { assert grads_ok(x) { mut t, move v => .Ok(t.activate(v[0], k)) }? }
+}
+
+test "gradients of mask and of cross-entropy with skipped targets" {
+    assert grads_ok(rand_inputs([[3, 3]])) { mut t, move v =>
+        try {
+            let masked = t.mask(v[0], [true, false, true, true, true, false, false, false, true])?
+            t.softmax(masked)?
+        }
+    }?
+    assert grads_ok(rand_inputs([[3, 4]])) { mut t, move v => try t.cross_entropy(v[0], [1, 0, 3], CrossEntropyOptions { ignore_index: .Some(0) }) }?
+}
+
+test "gradients of the transposed matmul, scatter and top-k" {
+    assert grads_ok(rand_inputs([[2, 2, 9], [3, 9]])) { mut t, move v => try t.matmul_transposed(v[0], v[1]) }?
+    assert grads_ok(rand_inputs([[3, 2]])) { mut t, move v => try t.scatter(v[0], [4, 0, 4], 5) }?
+    assert grads_ok(rand_inputs([[3, 5]])) { mut t, move v =>
+        try {
+            let best = t.top_k(v[0], 2)?
+            t.softmax(best)?
+        }
+    }?
+}
+
+test "gradients of rms norm, rotary, repeated heads and a cached causal mask" {
+    assert grads_ok(rand_inputs([[3, 4], [4]])) { mut t, move v => try t.rms_norm(v[0], v[1], 0.00001f32) }?
+    assert grads_ok(rand_inputs([[2, 3, 4]])) { mut t, move v => try t.rotary(v[0], 5, 100.0f32) }?
+    assert grads_ok(rand_inputs([[2, 2, 2, 3]])) { mut t, move v => try t.repeat_heads(v[0], 3) }?
+    assert grads_ok(rand_inputs([[2, 2, 5]])) { mut t, move v =>
+        try {
+            let masked = t.causal_mask(v[0])?
+            t.softmax(masked)?
+        }
+    }?
+}
+
+test "dropout keeps the mean, repeats with its seed and passes gradients only through kept elements" {
+    let p = Params.new()
+    let v = p.add("v", Tensor.full([20000], 1.0f32))
+    let plain = p.tape()
+    let same = plain.dropout(v, 0.25f32)?
+    assert same == v
+    let t = p.training_tape(3)
+    let d = t.dropout(v, 0.25f32)?
+    let again = p.training_tape(3)
+    let e = again.dropout(v, 0.25f32)?
+    assert t.value(d) == again.value(e)
+    let f = t.dropout(v, 0.25f32)?
+    assert t.value(d) != t.value(f)
+    let dropped: u64 = 0
+    for x in t.value(d).data {
+        assert x == 0.0f32 || (x - 4.0f32 / 3.0f32).abs() < 0.00001f32
+        if x == 0.0f32 { dropped += 1 }
+    }
+    assert dropped > 4700 && dropped < 5300
+    let loss = t.sum(d)
+    t.backward(loss)?
+    assert t.grad(v).to_vec() == t.value(d).data
+}
+
+test "rotary scores depend only on the distance between positions" {
+    let t = Tape.new()
+    let rng = std.rand.seeded(1)
+    let q = t.leaf(Tensor.randn([1, 8], 1.0f32, mut rng))
+    let k = t.leaf(Tensor.randn([1, 8], 1.0f32, mut rng))
+    let near_q = t.rotary(q, 7, 10000.0f32)?
+    let near_k = t.rotary(k, 4, 10000.0f32)?
+    let far_q = t.rotary(q, 103, 10000.0f32)?
+    let far_k = t.rotary(k, 100, 10000.0f32)?
+    let near = t.matmul_transposed(near_q, near_k)?
+    let far = t.matmul_transposed(far_q, far_k)?
+    assert (t.value(near).data[0] - t.value(far).data[0]).abs() < 0.0001f32
+    let start = t.rotary(q, 0, 10000.0f32)?
+    assert t.value(start).data == t.value(q).data
+}
+
+test "skipped targets don't change the loss" {
+    let t = Tape.new()
+    let two = t.leaf(Tensor.from_vec([2, 2], [1.0f32, 2.0f32, 0.5f32, -1.0f32])?)
+    let one = t.narrow(two, 0, 0, 1)?
+    let a = t.cross_entropy(two, [1, 0], CrossEntropyOptions { ignore_index: .Some(0) })?
+    let b = t.cross_entropy(one, [1])?
+    assert t.value(a).data == t.value(b).data
+    // With every target skipped, nothing counts, and the mean is NaN as in PyTorch.
+    let none = t.cross_entropy(two, [0, 0], CrossEntropyOptions { ignore_index: .Some(0) })?
+    assert t.value(none).data[0].is_nan()
+}
+
+test "the gradient check rejects a wrong gradient" {
+    // The kink of relu at 0 has a central difference of 0.5, but backward reports 0.
+    assert !grads_ok([Tensor.from_vec([1], [0.0f32])?]) { mut t, move v => .Ok(t.relu(v[0])) }?
+}
+
+test "a two-layer network has the hand-computed gradients" {
+    let t = Tape.new()
+    let x = t.leaf(Tensor.from_vec([1, 2], [1.0f32, 2.0f32])?)
+    let w = t.leaf(Tensor.from_vec([2, 2], [0.5f32, -1.0f32, 0.25f32, 1.0f32])?)
+    let v = t.leaf(Tensor.from_vec([2, 1], [3.0f32, -2.0f32])?)
+    let h = t.matmul(x, w)?
+    let r = t.relu(h)
+    let y = t.matmul(r, v)?
+    let loss = t.sum(y)
+    t.backward(loss)?
+    assert t.value(loss).data[0] == 1.0f32
+    assert t.grad(w).to_vec() == [3.0f32, -2.0f32, 6.0f32, -4.0f32]
+    assert t.grad(x).to_vec() == [3.5f32, -1.25f32]
+}
+
+test "softmax and cross-entropy have known values and survive large logits" {
+    let t = Tape.new()
+    let even = t.leaf(Tensor.zeros([2, 4]))
+    let ce = t.cross_entropy(even, [0, 3])?
+    assert (t.value(ce).data[0] - 1.3862944f32).abs() < 0.00001f32
+    let big = t.leaf(Tensor.from_vec([1, 2], [1000.0f32, 0.0f32])?)
+    let p = t.softmax(big)?
+    assert t.value(p).data[0] == 1.0f32 && t.value(p).data[1] == 0.0f32
+    let wrong = t.cross_entropy(big, [1])?
+    assert t.value(wrong).data[0] == 1000.0f32
+}
+
+test "operations refuse shapes that don't fit" {
+    let t = Tape.new()
+    let a = t.leaf(Tensor.zeros([2, 3]))
+    let b = t.leaf(Tensor.zeros([2, 2]))
+    assert (try t.add(a, b)).is_err()
+    assert (try t.matmul(a, b)).is_err()
+    assert (try t.transpose(a, 0, 2)).is_err()
+    assert (try t.reshape(a, [5])).is_err()
+    assert (try t.narrow(a, 1, 2, 2)).is_err()
+    assert (try t.cat([a, b], 0)).is_err()
+    let tall = t.leaf(Tensor.zeros([3, 2]))
+    assert (try t.causal_mask(tall)).is_err()
+    assert (try t.top_k(a, 4)).is_err()
+    assert (try t.rotary(a, 0, 10000.0f32)).is_err()
+    assert (try t.scatter(a, [0, 2], 2)).is_err()
+    assert (try t.dropout(a, 1.1f32)).is_err()
+    assert (try t.matmul_transposed(a, b)).is_err()
+    assert (try t.embedding(a, [2])).is_err()
+    assert (try t.cross_entropy(a, [0, 3])).is_err()
+    assert (try t.backward(a)).is_err()
+    assert (try Tensor.from_vec([2], [1.0f32])).is_err()
+}
+
+test "only what the loss depends on has a gradient" {
+    let p = Params.new()
+    let used = p.add("used", Tensor.full([2], 3.0f32))
+    let unused = p.add("unused", Tensor.full([2], 3.0f32))
+    let aside = p.add("aside", Tensor.full([2], 3.0f32))
+    let cancelled = p.add("cancelled", Tensor.full([2], 3.0f32))
+    let t = p.tape()
+    let elsewhere = t.mul(aside, used)?
+    let nothing = t.scale(cancelled, 0.0f32)
+    let sum = t.add(used, nothing)?
+    let loss = t.sum(sum)
+    t.backward(loss)?
+    assert t.grad(used) == [1.0f32, 1.0f32]
+    // A gradient of zeros is still a gradient.
+    assert t.grad(cancelled) == [0.0f32, 0.0f32]
+    assert t.grad(unused).is_empty() && t.grad(aside).is_empty() && t.grad(elsewhere).is_empty()
+    let grads = Tape.into_param_grads(move t)
+    assert [g.len() for g in grads] == [2, 0, 0, 2]
+}
+
+test "nodes that a gate turns off don't pass gradients on" {
+    let p = Params.new()
+    let a = p.add("a", Tensor.full([2], 3.0f32))
+    let b = p.add("b", Tensor.full([2], 3.0f32))
+    let t = p.graph(.None)
+    let share = t.leaf(Tensor.zeros([2]))
+    let from = t.next_node()
+    let y = t.scale(a, 2.0f32)
+    t.add_gate(share, from)
+    let part = t.mul(y, share)?
+    let sum = t.add(b, part)?
+    let loss = t.sum(sum)
+    assert t.gates().len() == 1 && t.gates()[0].share == share
+    assert t.reached(loss, [true])[0..2].to_vec() == [true, true]
+    assert t.reached(loss, [false])[0..2].to_vec() == [false, true]
+}
+
+test "the gradients of what is built from other operations agree with central differences" {
+    let wide = rand_inputs([[2, 1, 3], [4, 1]])
+    assert grads_ok(wide) { mut t, move v => try t.add(v[0], v[1]) }?
+    assert grads_ok(wide) { mut t, move v => try t.sub(v[1], v[0]) }?
+    assert grads_ok(wide) { mut t, move v => try t.mul(v[0], v[1]) }?
+    assert grads_ok(rand_inputs([[2, 3], [2, 3, 2]])) { mut t, move v => try t.matmul(v[0], v[1]) }?
+    let x = rand_inputs([[2, 3, 2]])
+    assert grads_ok(x) { mut t, move v => try t.softmax(v[0], 1) }?
+    assert grads_ok(x) { mut t, move v => try t.sum_dims(v[0], [0, 1]) }?
+    assert grads_ok(x) { mut t, move v => try t.mean_dims(v[0], [1], true) }?
+    assert grads_ok(x) { mut t, move v => .Ok(t.softplus(v[0], 2.0f32)) }?
+    assert grads_ok(rand_inputs([[2, 2, 3], [2, 3], [2, 3]])) { mut t, move v => try t.layer_norm(v[0], v[1], v[2]) }?
+    assert grads_ok(rand_inputs([[2, 2, 3], [2, 3]])) { mut t, move v => try t.rms_norm(v[0], v[1]) }?
+    for reduction in [Reduction.Mean, .Sum, .None] {
+        let options = CrossEntropyOptions { reduction, weight: .Some([1.0f32, 0.5f32, 2.0f32]), ignore_index: .Some(1), label_smoothing: 0.3f32 }
+        assert grads_ok(x) { mut t, move v => try t.cross_entropy(v[0], [0, 1, 2, 2], options) }?
+    }
+}

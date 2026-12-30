@@ -1,0 +1,148 @@
+namespace torch.models
+
+priv fn moe_config(top_k: u64) -> TransformerConfig { TransformerConfig { width: 4, heads: 1, layers: 1, context: 4, inner: .Some(6), experts: .Some(Experts { count: 3, top_k }) } }
+
+priv fn new_moe(mut p: torch.Params, top_k: u64, mut rng: std.rand.Rng) -> MoE { MoE.new(mut p, "moe", moe_config(top_k), Experts { count: 3, top_k }, mut rng) }
+
+/// The whole mixture written out by hand: every expert on every token, weighted by its share.
+priv fn dense_moe(m: MoE, mut t: torch.Tape, x: torch.Var) -> torch.Var fails { torch.ShapeError } {
+    let scores = m.router.forward(mut t, x)?
+    let best = t.top_k(scores, m.options.top_k)?
+    let shares = t.softmax(best)?
+    let total = t.scale(x, 0.0f32)
+    for e in 0..m.experts.len() {
+        let y = m.experts[e].forward(mut t, x)?
+        let share = t.narrow(shares, 1, e.to_i64(), 1)?
+        let part = scale_rows(mut t, y, share)?
+        total = t.add(total, part)?
+    }
+    total
+}
+
+test "running experts only on their own tokens changes neither outputs nor gradients" {
+    let rng = std.rand.seeded(4)
+    let p = torch.Params.new()
+    let m = new_moe(mut p, 2, mut rng)
+    let x = torch.Tensor.randn([5, 4], 1.0f32, mut rng)
+    let w = torch.Tensor.randn([5, 4], 1.0f32, mut rng)
+    let results: Vec<(Vec<f32>, Vec<Vec<f32>>)> = []
+    for dense in [false, true] {
+        let t = p.tape()
+        let vx = t.leaf(x.clone())
+        let y = if dense { dense_moe(m, mut t, vx)? } else { m.forward(mut t, vx)? }
+        let vw = t.leaf(w.clone())
+        let scaled = t.mul(y, vw)?
+        let loss = t.sum(scaled)
+        t.backward(loss)?
+        let out = t.value(y).data.clone()
+        results.push((move out, torch.Tape.into_param_grads(move t)))
+    }
+    assert all_close(results[0].0, results[1].0, 0.00001f32)
+    for k in 0..p.len() { assert all_close(results[0].1[k], results[1].1[k], 0.0001f32) }
+}
+
+test "the balance penalty is smallest for an even router" {
+    let rng = std.rand.seeded(4)
+    let p = torch.Params.new()
+    let m = new_moe(mut p, 1, mut rng)
+    let x = torch.Tensor.randn([1, 6, 4], 1.0f32, mut rng)
+    let uneven = penalty_of(p, m, x)?
+    p.set(0, torch.Tensor.zeros([3, 4]))?
+    let even = penalty_of(p, m, x)?
+    assert (even - 0.01f32).abs() < 0.000001f32 && uneven > even
+}
+
+priv fn penalty_of(p: torch.Params, m: MoE, x: torch.Tensor) -> f32 fails { torch.ShapeError } {
+    let t = p.training_tape(0)
+    let v = t.leaf(x.clone())
+    m.forward(mut t, v)?
+    let zero = t.leaf(torch.Tensor.zeros([]))
+    let total = t.with_penalties(zero)?
+    t.value(total).data[0]
+}
+
+test "a gated network multiplies its two halves" {
+    let p = torch.Params.new()
+    let rng = std.rand.seeded(1)
+    let c = TransformerConfig { width: 1, heads: 1, layers: 1, context: 1, inner: .Some(1), gated: true, bias: false, activation: .Relu }
+    let f = FeedForward.new(mut p, "ff", c, mut rng)
+    p.set(0, torch.Tensor.full([1, 1], 3.0f32))?
+    p.set(1, torch.Tensor.full([1, 1], 5.0f32))?
+    p.set(2, torch.Tensor.full([1, 1], 0.5f32))?
+    let t = p.tape()
+    let x = t.leaf(torch.Tensor.full([1, 1], 2.0f32))
+    let y = f.forward(mut t, x)?
+    assert t.value(y).data[0] == 30.0f32
+}
+
+test "moe, llama-style and dropout models learn a sequence" {
+    let base = TransformerConfig { width: 16, heads: 4, layers: 1, context: 8 }
+    let configs: Vec<TransformerConfig> = [
+        TransformerConfig { experts: .Some(Experts { count: 3, top_k: 1 }), ..base }
+        TransformerConfig { positions: .Rotary(10000.0f32), kv_heads: .Some(2), norm_kind: .Rms, gated: true, bias: false, activation: .Silu, ..base }
+        TransformerConfig { dropout: 0.1f32, ..base }
+    ]
+    for c in configs {
+        let rng = std.rand.seeded(1)
+        let p = torch.Params.new()
+        let body = Decoder.new(mut p, "decoder", c, mut rng)
+        let model = LanguageModel.new<Decoder>(mut p, 5, 16, move body, mut rng)
+        let opt = torch.optim.Adam.new(p, torch.optim.AdamOptions { lr: 0.01f32 })
+        let ids: Vec<u64> = [0, 1, 2, 4, 1, 3, 0, 1]
+        for _i in 0..150 { model.train_step(mut p, mut opt, ids, [1, 2, 4, 1, 3, 0, 1, 2], 1, .Some(1.0f32))? }
+        let out: Vec<u64> = [0]
+        model.generate(p, mut out, 7, 8, 0.0f32, mut rng)?
+        assert out == ids
+    }
+}
+
+test "whole-model gradients of the llama-style parts match central differences" {
+    let c = TransformerConfig { width: 4, heads: 2, layers: 1, context: 3, positions: .Rotary(100.0f32), kv_heads: .Some(1), norm_kind: .Rms, gated: true, bias: false, activation: .Silu }
+    let rng = std.rand.seeded(6)
+    let p = torch.Params.new()
+    let body = Decoder.new(mut p, "decoder", c, mut rng)
+    assert model_grads_ok(p, body, mut rng)?
+}
+
+test "an expert that no token chose has no gradient, and training leaves it alone" {
+    let rng = std.rand.seeded(4)
+    let p = torch.Params.new()
+    let m = new_moe(mut p, 1, mut rng)
+    // One token chooses one expert, so the other two are idle.
+    let x = torch.Tensor.randn([1, 4], 1.0f32, mut rng)
+    let t = p.tape()
+    let v = t.leaf(x.clone())
+    let y = m.forward(mut t, v)?
+    let loss = t.sum(y)
+    t.backward(loss)?
+    let grads = torch.Tape.into_param_grads(move t)
+    let idle: Vec<u64> = []
+    for e in 0..3 {
+        let i = p.find("moe.experts.$e.up.weight") ?? 0
+        if grads[i].is_empty() { idle.push(e) }
+    }
+    assert idle.len() == 2
+    // A lazy tape runs every expert, and marks each with the share that decides whether it counts.
+    let g = p.graph(.None)
+    let gv = g.leaf(x.clone())
+    let gy = m.forward(mut g, gv)?
+    let gloss = g.sum(gy)
+    assert g.gates().len() == 3
+    let reached = g.reached(gloss, [!idle.contains(e) for e in 0..3])
+    for i in 0..p.len() { assert reached[i] == !grads[i].is_empty() }
+}
+
+test "a NaN token gives NaN, and leaves the other tokens alone" {
+    let rng = std.rand.seeded(4)
+    let p = torch.Params.new()
+    let m = new_moe(mut p, 2, mut rng)
+    let x = torch.Tensor.randn([3, 4], 1.0f32, mut rng)
+    let clean = p.tape()
+    let v = clean.leaf(x.clone())
+    let y = m.forward(mut clean, v)?
+    x.data[5] = std.f32.NAN
+    let t = p.tape()
+    let w = t.leaf(move x)
+    let z = m.forward(mut t, w)?
+    for i in 0..12 { assert if i / 4 == 1 { t.value(z).data[i].is_nan() } else { t.value(z).data[i] == clean.value(y).data[i] } }
+}

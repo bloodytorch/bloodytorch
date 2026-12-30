@@ -1,0 +1,49 @@
+/// A stack of Transformer blocks in which every position sees the whole sequence.
+namespace torch.models
+
+/// Self-attention, then the feed-forward part.
+priv struct EncoderBlock { attn_norm: Norm, attn: Attention, ff_norm: Norm, ff: Feed }
+
+pub struct Encoder {
+    priv positions: Option<torch.nn.Embedding>
+    priv blocks: Vec<EncoderBlock>
+    priv out_norm: Option<Norm>
+    priv order: NormOrder
+    priv drop: torch.nn.Dropout
+    priv context: u64
+}
+
+pub fn Encoder.new(mut p: torch.Params, name: str, c: TransformerConfig, mut rng: std.rand.Rng) -> Encoder requires c.is_valid() {
+    let positions = new_positions(mut p, "${name}.positions", c, mut rng)
+    let blocks: Vec<EncoderBlock> = []
+    for i in 0..c.layers {
+        let attn_norm = new_norm(mut p, "${name}.${i}.attn_norm", c)
+        let attn = Attention.new(mut p, "${name}.${i}.attn", c, mut rng)
+        let ff_norm = new_norm(mut p, "${name}.${i}.ff_norm", c)
+        let ff = new_feed(mut p, "${name}.${i}.ff", c, mut rng)
+        blocks.push(EncoderBlock { attn_norm, attn, ff_norm, ff })
+    }
+    let out_norm = new_out_norm(mut p, "${name}.out_norm", c)
+    Encoder { positions, blocks, out_norm, order: c.norm, drop: torch.nn.Dropout.new(c.dropout), context: c.context }
+}
+
+/// Maps `[batch, time, width]` to the same shape. `keep` has one entry per position of
+/// `[batch, time]`, false for padding, which no position reads; empty keeps all.
+pub fn Encoder.forward(e: Encoder, mut t: torch.Tape, x: torch.Var, keep: [bool]) -> torch.Var fails { torch.ShapeError } {
+    let mask = AttentionMask { causal: false, keep: keep.to_vec() }
+    let h = add_positions(e.positions, e.drop, e.context, mut t, "encoder", x, 0)?
+    for b in e.blocks {
+        let a = part_input(b.attn_norm, e.order, mut t, h)?
+        let attended = b.attn.forward(mut t, a, a, mask)?
+        let kept = e.drop.forward(mut t, attended)?
+        h = part_output(b.attn_norm, e.order, mut t, h, kept)?
+        let f = part_input(b.ff_norm, e.order, mut t, h)?
+        let mapped = feed(b.ff, mut t, f)?
+        let kept_ff = e.drop.forward(mut t, mapped)?
+        h = part_output(b.ff_norm, e.order, mut t, h, kept_ff)?
+    }
+    match e.out_norm {
+        .Some(n) => normalize(n, mut t, h)?
+        .None => h
+    }
+}

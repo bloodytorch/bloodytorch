@@ -1,0 +1,412 @@
+/// Reads the pickle inside a PyTorch `.pt` file as plain data. Pickle is a small program that can
+/// name any Python function to call; this knows only the few that describe tensors and refuses
+/// everything else, so a file can't make anything run. The result has to be a dict of tensors, or
+/// of such dicts; any other value in it is refused too, not skipped.
+namespace torch.io
+
+/// A value on the pickle machine's stack.
+priv enum Pickled {
+    Mark
+    Nothing
+    Number { value: i64 }
+    Text { text: str }
+    /// A tuple or a list. `depth` is how many of these and dicts are inside each other.
+    Items { items: Vec<Pickled>, depth: u64 }
+    Dict { items: Vec<(str, Pickled)>, depth: u64 }
+    /// The name of a Python function or class.
+    Global { name: str }
+    /// A block of `count` numbers in the archive entry `data/<key>`.
+    Storage { dtype: str, key: str, count: u64 }
+    Array { array: PickledArray }
+}
+
+/// A tensor of `shape` that begins `offset` numbers into storage `key`.
+/// The storage holds `count` numbers in all.
+priv struct PickledArray { dtype: str, key: str, offset: u64, count: u64, shape: Vec<u64> }
+
+/// Copies of remembered values that one file may use, which stops a tiny file from growing huge.
+priv const MAX_COPIED: u64 = 1_000_000
+
+/// How deep values may be nested, since code that walks them, or frees them, uses the stack.
+priv const MAX_DEPTH: u64 = 32
+
+priv struct Unpickler { bytes: Vec<u8>, at: u64, stack: Vec<Pickled>, memo: Map<u64, Pickled>, copied: u64 }
+
+priv fn bad_pickle(why: str) -> CheckpointError { CheckpointError.Malformed { why: "pickle: $why" } }
+
+priv fn depth_of(p: Pickled) -> u64 {
+    match p {
+        .Items { depth, .. } => depth
+        .Dict { depth, .. } => depth
+        _ => 0
+    }
+}
+
+/// The depth of a value that holds `inner`, which itself is `outer` deep so far.
+priv fn deeper(outer: u64, inner: Pickled) -> u64 fails { CheckpointError } {
+    let depth = std.num.max(outer, 1 + depth_of(inner))
+    if depth > MAX_DEPTH { fail bad_pickle("nested too deeply") }
+    depth
+}
+
+priv fn items_of(move items: Vec<Pickled>) -> Pickled fails { CheckpointError } {
+    let depth: u64 = 1
+    for i in items { depth = deeper(depth, i)? }
+    Pickled.Items { items, depth }
+}
+
+priv fn empty_dict() -> Pickled { Pickled.Dict { items: [], depth: 1 } }
+
+/// The next `n` bytes as an unsigned little-endian number, `n` at most 8.
+priv fn Unpickler.uint(mut u: Unpickler, n: u64) -> u64 fails { CheckpointError } {
+    if u.bytes.len() - u.at < n { fail bad_pickle("ends early") }
+    let v: u64 = 0
+    for i in 0..n { v |= u.bytes[u.at + i].to_u64() << (8 * i) }
+    u.at += n
+    v
+}
+
+priv fn Unpickler.text(mut u: Unpickler, len: u64) -> str fails { CheckpointError } {
+    if u.bytes.len() - u.at < len { fail bad_pickle("ends early") }
+    let from = u.at
+    u.at += len
+    std.text.from_utf8(u.bytes[from..from + len].to_vec()) catch { _ => fail bad_pickle("text isn't UTF-8") }
+}
+
+priv fn Unpickler.line(mut u: Unpickler) -> str fails { CheckpointError } {
+    let end = u.at
+    while end < u.bytes.len() && u.bytes[end] != 10 { end += 1 }
+    let s = u.text(end - u.at)?
+    let _ = u.uint(1)?
+    s
+}
+
+priv fn Unpickler.pop(mut u: Unpickler) -> Pickled fails { CheckpointError } {
+    let .Ok(v) = try u.stack.pop() else { fail bad_pickle("empty stack") }
+    v
+}
+
+/// Takes everything above the topmost mark, and the mark.
+priv fn Unpickler.pop_to_mark(mut u: Unpickler) -> Vec<Pickled> fails { CheckpointError } {
+    let items: Vec<Pickled> = []
+    loop {
+        let v = u.pop()?
+        if v is .Mark { break }
+        items.push(move v)
+    }
+    items.reverse()
+    items
+}
+
+priv fn Unpickler.remember(mut u: Unpickler, key: u64) fails { CheckpointError } {
+    if u.stack.is_empty() { fail bad_pickle("empty stack") }
+    let top = u.stack[u.stack.len() - 1].clone()
+    // A dict or list may still change, so a copy of it now could be wrong later.
+    let kept = match top {
+        .Dict { .. } => Pickled.Mark
+        .Items { items, .. } => if items.is_empty() { Pickled.Mark } else { top }
+        _ => top
+    }
+    u.memo.insert(key, move kept)
+}
+
+priv fn size_of(p: Pickled) -> u64 {
+    match p {
+        .Items { items, .. } => {
+            let n: u64 = 1
+            for i in items { n += size_of(i) }
+            n
+        }
+        .Text(text) => 1 + text.len() / 16
+        .Array { array } => 1 + array.shape.len()
+        _ => 1
+    }
+}
+
+priv fn Unpickler.recall(mut u: Unpickler, key: u64) fails { CheckpointError } {
+    let .Some(v) = u.memo.lookup(key) else { fail bad_pickle("unknown memo $key") }
+    if v is .Mark { fail CheckpointError.Unsupported { what: "a pickle that uses one dict or list twice" } }
+    u.copied += size_of(v)
+    if u.copied > MAX_COPIED { fail bad_pickle("too many copies") }
+    u.stack.push(v)
+}
+
+/// Adds `flat`, alternating keys and values, to the dict on top of the stack.
+priv fn Unpickler.set_items(mut u: Unpickler, move flat: Vec<Pickled>) fails { CheckpointError } {
+    let top = u.pop()?
+    let .Dict { items, depth } = move top else { fail bad_pickle("items for something other than a dict") }
+    if flat.len() % 2 != 0 { fail bad_pickle("a key without a value") }
+    let key: Option<str> = .None
+    for v in move flat {
+        match key {
+            .None => key = .Some(key_name(v)?)
+            .Some(k) => {
+                depth = deeper(depth, v)?
+                items.push((k.clone(), v))
+                key = .None
+            }
+        }
+    }
+    u.stack.push(.Dict { items, depth })
+}
+
+priv fn key_name(p: Pickled) -> str fails { CheckpointError } {
+    match p {
+        .Text(text) => text.clone()
+        .Number(value) => "$value"
+        _ => fail CheckpointError.Unsupported { what: "a dict key that isn't text or a number" }
+    }
+}
+
+priv fn Unpickler.append_items(mut u: Unpickler, move more: Vec<Pickled>) fails { CheckpointError } {
+    let top = u.pop()?
+    let .Items { items, depth } = move top else { fail bad_pickle("append to something other than a list") }
+    for v in move more {
+        depth = deeper(depth, v)?
+        items.push(v)
+    }
+    u.stack.push(.Items { items, depth })
+}
+
+/// The dtype of a `torch.*Storage` class, named as in `.safetensors`.
+priv fn storage_dtype(class: str) -> Option<str> {
+    let names: [(str, str); 10] = [("FloatStorage", "F32"), ("HalfStorage", "F16"), ("BFloat16Storage", "BF16"), ("DoubleStorage", "F64"), ("LongStorage", "I64"), ("IntStorage", "I32"), ("ShortStorage", "I16"), ("CharStorage", "I8"), ("ByteStorage", "U8"), ("BoolStorage", "BOOL")]
+    for n in names {
+        if class == "torch ${n.0}" { return .Some(n.1.clone()) }
+    }
+    .None
+}
+
+priv fn is_known_global(name: str) -> bool { name == "torch._utils _rebuild_tensor_v2" || name == "torch._utils _rebuild_parameter" || name == "collections OrderedDict" || storage_dtype(name).is_some() }
+
+priv fn Unpickler.push_global(mut u: Unpickler, move name: str) fails { CheckpointError } {
+    if !is_known_global(name) { fail CheckpointError.Unsupported { what: "a pickle that uses Python's '$name'" } }
+    u.stack.push(.Global { name })
+}
+
+priv fn as_unsigned(p: Pickled) -> u64 fails { CheckpointError } {
+    if p is .Number(v) {
+        if v >= 0 { return v.to_u64() }
+    }
+    fail bad_pickle("expected a size")
+}
+
+priv fn as_sizes(p: Pickled) -> Vec<u64> fails { CheckpointError } {
+    let .Items { items, .. } = p else { fail bad_pickle("expected sizes") }
+    let out: Vec<u64> = []
+    for i in items { out.push(as_unsigned(i)?) }
+    out
+}
+
+/// Whether `p` is a dict without entries, as in place of a tensor's hooks, which would be code.
+priv fn is_empty_dict(p: Pickled) -> bool {
+    match p {
+        .Dict { items, .. } => items.is_empty()
+        _ => false
+    }
+}
+
+/// The only calls allowed: building a tensor, a parameter or an empty dict.
+priv fn call_global(name: str, args: [Pickled]) -> Pickled fails { CheckpointError } {
+    if name == "collections OrderedDict" && args.is_empty() { return empty_dict() }
+    // Data, whether it needs a gradient, and hooks.
+    if name == "torch._utils _rebuild_parameter" && args.len() == 3 && args[0] is .Array(_) && is_empty_dict(args[2]) { return args[0].clone() }
+    // Storage, offset, shape, strides, whether it needs a gradient, and hooks.
+    if name == "torch._utils _rebuild_tensor_v2" && args.len() == 6 && args[4] is .Number(_) && is_empty_dict(args[5]) {
+        let .Storage { dtype, key, count } = args[0] else { fail bad_pickle("a tensor without storage") }
+        let offset = as_unsigned(args[1])?
+        let shape = as_sizes(args[2])?
+        let strides = as_sizes(args[3])?
+        if strides.len() != shape.len() { fail bad_pickle("strides don't fit the shape") }
+        let .Some(n) = checked_numel(shape) else { fail bad_pickle("impossible shape") }
+        let expected: u64 = 1
+        // Without elements strides mean nothing, and the product could overflow.
+        for back in 0..if n > 0 { shape.len() } else { 0 } {
+            let d = shape.len() - 1 - back
+            if shape[d] != 1 && strides[d] != expected { fail CheckpointError.Unsupported { what: "a transposed or sliced tensor; save a .contiguous() copy" } }
+            expected *= shape[d]
+        }
+        if offset > count || n > count - offset { fail bad_pickle("a tensor runs past its storage") }
+        return Pickled.Array { array: PickledArray { dtype: dtype.clone(), key: key.clone(), offset, count, shape } }
+    }
+    fail CheckpointError.Unsupported { what: "a pickle that calls '$name' this way" }
+}
+
+/// Elements in `shape`, or `None` beyond what any file could hold.
+priv fn checked_numel(shape: [u64]) -> Option<u64> {
+    for d in shape { if d == 0 { return .Some(0) } }
+    let n: u64 = 1
+    for d in shape {
+        if d >= 1u64 << 40 { return .None }
+        if n > (1u64 << 40) / d { return .None }
+        n *= d
+    }
+    .Some(n)
+}
+
+/// Takes what the pickle leaves behind, which has to be one value and the end of the file.
+priv fn Unpickler.finish(mut u: Unpickler) -> Pickled fails { CheckpointError } {
+    let result = u.pop()?
+    if !u.stack.is_empty() { fail bad_pickle("values left over") }
+    if u.at != u.bytes.len() { fail bad_pickle("data after the end") }
+    result
+}
+
+/// Fails unless `state`, the attributes a dict is given, is only the `_metadata` that every module's
+/// `state_dict` has: version numbers of layers, which hold no tensors.
+priv fn check_attributes(state: Pickled) fails { CheckpointError } {
+    let .Dict { items, .. } = state else { fail CheckpointError.Unsupported { what: "a dict with attributes" } }
+    for i in items {
+        if i.0 != "_metadata" { fail CheckpointError.Unsupported { what: "a dict with the attribute '${i.0}'" } }
+    }
+}
+
+/// Runs the pickle in `bytes` and returns the value it describes.
+priv fn unpickle(move bytes: Vec<u8>) -> Pickled fails { CheckpointError } {
+    let u = Unpickler { bytes, at: 0, stack: [], memo: Map.new(), copied: 0 }
+    loop {
+        let op = u.uint(1)?
+        match op {
+            0x80 => {
+                let version = u.uint(1)?
+                if version > 5 { fail CheckpointError.Unsupported { what: "pickle protocol $version" } }
+            }
+            0x95 => { let _ = u.uint(8)? }
+            '.' => return u.finish()?
+            '(' => u.stack.push(.Mark)
+            'N' => u.stack.push(.Nothing)
+            0x88 => u.stack.push(.Number(1))
+            0x89 => u.stack.push(.Number(0))
+            'K' => u.stack.push(.Number(u.uint(1)?.to_i64()))
+            'M' => u.stack.push(.Number(u.uint(2)?.to_i64()))
+            'J' => {
+                let v = u.uint(4)?.to_i64()
+                u.stack.push(.Number(if v >= 1i64 << 31 { v - (1i64 << 32) } else { v }))
+            }
+            0x8a => {
+                let n = u.uint(1)?
+                if n > 7 { fail CheckpointError.Unsupported { what: "a pickle with a huge number" } }
+                let v = u.uint(n)?.to_i64()
+                let negative = n > 0 && v >= (1u64 << (8 * n - 1)).to_i64()
+                u.stack.push(.Number(if negative { v - (1u64 << (8 * n)).to_i64() } else { v }))
+            }
+            // Only training settings have floats, and those are refused at the end.
+            'G' => {
+                let _ = u.uint(8)?
+                u.stack.push(.Nothing)
+            }
+            'X' => {
+                let n = u.uint(4)?
+                let text = u.text(n)?
+                u.stack.push(.Text { text })
+            }
+            0x8c => {
+                let n = u.uint(1)?
+                let text = u.text(n)?
+                u.stack.push(.Text { text })
+            }
+            'c' => {
+                let module = u.line()?
+                let name = u.line()?
+                u.push_global("$module $name")?
+            }
+            0x93 => {
+                let name = key_name(u.pop()?)?
+                let module = key_name(u.pop()?)?
+                u.push_global("$module $name")?
+            }
+            '}' => u.stack.push(empty_dict())
+            ']' => u.stack.push(items_of([])?)
+            ')' => u.stack.push(items_of([])?)
+            't' => {
+                let items = u.pop_to_mark()?
+                u.stack.push(items_of(move items)?)
+            }
+            0x85 | 0x86 | 0x87 => {
+                let items: Vec<Pickled> = []
+                for _i in 0..op - 0x84 { items.push(u.pop()?) }
+                items.reverse()
+                u.stack.push(items_of(move items)?)
+            }
+            'q' => {
+                let k = u.uint(1)?
+                u.remember(k)?
+            }
+            'r' => {
+                let k = u.uint(4)?
+                u.remember(k)?
+            }
+            0x94 => {
+                let k = u.memo.len()
+                u.remember(k)?
+            }
+            'h' => {
+                let k = u.uint(1)?
+                u.recall(k)?
+            }
+            'j' => {
+                let k = u.uint(4)?
+                u.recall(k)?
+            }
+            's' => {
+                let value = u.pop()?
+                let key = u.pop()?
+                u.set_items([key, value])?
+            }
+            'u' => {
+                let flat = u.pop_to_mark()?
+                u.set_items(move flat)?
+            }
+            'a' => {
+                let value = u.pop()?
+                u.append_items([value])?
+            }
+            'e' => {
+                let more = u.pop_to_mark()?
+                u.append_items(move more)?
+            }
+            'Q' => {
+                let id = u.pop()?
+                u.stack.push(storage_of(id)?)
+            }
+            'R' => {
+                let args = u.pop()?
+                let function = u.pop()?
+                let .Global { name } = function else { fail bad_pickle("call of something that isn't a function") }
+                let .Items { items, .. } = args else { fail bad_pickle("call without arguments") }
+                u.stack.push(call_global(name, items)?)
+            }
+            'b' => {
+                let state = u.pop()?
+                let top = u.pop()?
+                if !(top is .Dict { .. }) { fail CheckpointError.Unsupported { what: "a pickled Python object; save a state_dict instead" } }
+                check_attributes(state)?
+                u.stack.push(move top)
+            }
+            _ => fail CheckpointError.Unsupported { what: "pickle instruction $op" }
+        }
+    }
+}
+
+/// The storage named by a persistent id `("storage", class, key, device, count)`.
+priv fn storage_of(id: Pickled) -> Pickled fails { CheckpointError } {
+    let .Items { items, .. } = id else { fail bad_pickle("unknown storage id") }
+    if items.len() != 5 || key_name(items[0])? != "storage" { fail bad_pickle("unknown storage id") }
+    let .Global { name } = items[1] else { fail bad_pickle("storage without a type") }
+    let .Some(dtype) = storage_dtype(name) else { fail bad_pickle("storage without a type") }
+    Pickled.Storage { dtype, key: key_name(items[2])?, count: as_unsigned(items[4])? }
+}
+
+/// Lists every tensor of the dict `p`, joining the names of nested dicts with dots. Fails if `p` or
+/// anything in it is neither a dict nor a tensor.
+priv fn collect_arrays(p: Pickled, prefix: str, mut out: Vec<(str, PickledArray)>) fails { CheckpointError } {
+    let .Dict { items, .. } = p else { fail CheckpointError.Unsupported { what: "a file that isn't a dict of tensors; save a state_dict" } }
+    for i in items {
+        let name: str = if prefix == "" { i.0.clone() } else { "$prefix.${i.0}" }
+        match i.1 {
+            .Array { array } => out.push((name, array.clone()))
+            .Dict { .. } => collect_arrays(i.1, name, mut out)?
+            _ => fail CheckpointError.Unsupported { what: "'$name', which isn't a tensor; save only the state_dict" }
+        }
+    }
+}

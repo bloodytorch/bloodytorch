@@ -1,0 +1,17 @@
+/// `torch.models`: this library's own models, which PyTorch doesn't have: GPT-style decoders,
+/// language models around any sequence model, and an encoder-decoder with its embeddings.
+Package {
+    name: "torch.models"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "torch", caps: [] }
+        Dep { name: "torch.optim", caps: [] }
+        Dep { name: "torch.nn", caps: [] }
+    ]
+    test_caps: [.Fs, .Scheduler]
+    test_deps: [
+        Dep { name: "torch.data", caps: [.Scheduler] }
+        Dep { name: "torch.io", caps: [.Fs] }
+    ]
+}

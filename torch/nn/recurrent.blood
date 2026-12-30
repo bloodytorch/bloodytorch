@@ -1,0 +1,182 @@
+/// What `RNN` and `LSTM` have in common: layers, directions, states and the shapes PyTorch gives them.
+namespace torch.nn
+
+/// How a cell turns its two linear maps into the next state.
+@derive(Copy, Eq)
+priv enum Step { Tanh, Relu, LSTM }
+
+/// One layer in one direction.
+@derive(Copy)
+priv struct Cell { from_input: Linear, from_hidden: Linear }
+
+/// `h`, and for an LSTM `c`, each `[batch, hidden]`.
+@derive(Copy)
+priv struct State { h: torch.Var, c: Option<torch.Var> }
+
+/// The options of both networks.
+@derive(Copy)
+priv struct RecurrentOptions { bias: bool, batch_first: bool, dropout: f32, bidirectional: bool }
+
+/// `cells` holds each layer's forward direction, followed by its backward one if there are two.
+priv struct Recurrent { step: Step, cells: Vec<Cell>, inputs: u64, hidden: u64, directions: u64, batch_first: bool, drop: Dropout }
+
+/// Everything starts uniform within `1 / sqrt(hidden)` of 0.
+priv fn new_recurrent(mut p: torch.Params, name: str, step: Step, inputs: u64, hidden: u64, layers: u64, o: RecurrentOptions, mut rng: std.rand.Rng) -> Recurrent requires hidden > 0 && layers > 0 {
+    let directions: u64 = if o.bidirectional { 2 } else { 1 }
+    // An LSTM's maps give the input gate, forget gate, candidate and output gate side by side.
+    let width = if step == .LSTM { 4 * hidden } else { hidden }
+    let bound = 1.0f32 / hidden.to_f32().sqrt()
+    let cells: Vec<Cell> = []
+    for i in 0..layers {
+        for d in 0..directions {
+            let end: str = if d == 0 { "l$i" } else { "l${i}_reverse" }
+            let reads = if i == 0 { inputs } else { hidden * directions }
+            let input_weight = p.add_uniform("$name.weight_ih_$end", [width, reads], bound, mut rng)
+            let hidden_weight = p.add_uniform("$name.weight_hh_$end", [width, hidden], bound, mut rng)
+            p.mark_linear(input_weight)
+            p.mark_linear(hidden_weight)
+            let cell = Cell { from_input: Linear { weight: input_weight, bias: .None }, from_hidden: Linear { weight: hidden_weight, bias: .None } }
+            if o.bias {
+                cell.from_input.bias = .Some(p.add_uniform("$name.bias_ih_$end", [width], bound, mut rng))
+                cell.from_hidden.bias = .Some(p.add_uniform("$name.bias_hh_$end", [width], bound, mut rng))
+            }
+            if d == 0 && !o.bidirectional && step != .Relu { mark_former(mut p, cell, "$name.$i", step) }
+            cells.push(cell)
+        }
+    }
+    Recurrent { step, cells, inputs, hidden, directions, batch_first: o.batch_first, drop: Dropout.new(o.dropout) }
+}
+
+/// Older versions had one bias, other names, and the last two parts of an LSTM the other way round.
+/// They had one direction, always a bias, and no relu.
+priv fn mark_former(mut p: torch.Params, cell: Cell, name: str, step: Step) {
+    let .Some(bias) = cell.from_input.bias else { return }
+    let .Some(new_bias) = cell.from_hidden.bias else { return }
+    let parts: Vec<u64> = if step == .LSTM { [0, 1, 3, 2] } else { [0] }
+    p.mark_former(cell.from_input.weight, .Renamed { name: "$name.input.weight", parts: parts.clone() })
+    p.mark_former(cell.from_hidden.weight, .Renamed { name: "$name.hidden.weight", parts: parts.clone() })
+    p.mark_former(bias, .Renamed { name: "$name.input.bias", parts })
+    p.mark_former(new_bias, .Absent)
+}
+
+priv fn next_state(r: Recurrent, cell: Cell, mut t: torch.Tape, x: torch.Var, s: State) -> State fails { torch.ShapeError } {
+    let a = cell.from_input.forward(mut t, x)?
+    let b = cell.from_hidden.forward(mut t, s.h)?
+    let all = t.add(a, b)?
+    let .Some(c) = s.c else { return State { h: if r.step == .Relu { t.relu(all) } else { t.tanh(all) }, c: .None } }
+    let n = r.hidden
+    let input_part = t.narrow(all, 1, 0, n)?
+    let forget_part = t.narrow(all, 1, n.to_i64(), n)?
+    let candidate_part = t.narrow(all, 1, 2 * n.to_i64(), n)?
+    let output_part = t.narrow(all, 1, 3 * n.to_i64(), n)?
+    let input_gate = t.sigmoid(input_part)
+    let forget_gate = t.sigmoid(forget_part)
+    let candidate = t.tanh(candidate_part)
+    let output_gate = t.sigmoid(output_part)
+    let kept = t.mul(forget_gate, c)?
+    let added = t.mul(input_gate, candidate)?
+    let next_c = t.add(kept, added)?
+    let shown = t.tanh(next_c)
+    State { h: t.mul(output_gate, shown)?, c: .Some(next_c) }
+}
+
+/// Replaces each step's `[batch, inputs]` with the last layer's output, and each cell's starting state
+/// with its final one. The backward direction's final state is the one after the first step.
+priv fn run_layers(r: Recurrent, mut t: torch.Tape, mut steps: Vec<torch.Var>, mut states: Vec<State>) fails { torch.ShapeError } {
+    for layer in 0..r.cells.len() / r.directions {
+        // Between layers only, so not on what the last one gives.
+        if layer > 0 { for i in 0..steps.len() { steps[i] = r.drop.forward(mut t, steps[i])? } }
+        let read = steps.clone()
+        for d in 0..r.directions {
+            let k = layer * r.directions + d
+            for n in 0..read.len() {
+                let i = if d == 0 { n } else { read.len() - 1 - n }
+                states[k] = next_state(r, r.cells[k], mut t, read[i], states[k])?
+                steps[i] = if d == 0 { states[k].h } else { t.cat([steps[i], states[k].h], 1)? }
+            }
+        }
+    }
+}
+
+/// Splits `x` into one `[batch, inputs]` for each entry of dimension `time`, which is 0 or 1.
+priv fn split_steps(r: Recurrent, mut t: torch.Tape, op: str, x: torch.Var, time: u64) -> Vec<torch.Var> fails { torch.ShapeError } {
+    let shape = t.shape(x).to_vec()
+    if shape.len() != 3 || shape[time] == 0 || shape[2] != r.inputs { fail torch.ShapeError.Invalid { op: op.clone(), shape } }
+    let steps: Vec<torch.Var> = []
+    for i in 0..shape[time] {
+        let step = t.narrow(x, time.to_i64(), i.to_i64(), 1)?
+        steps.push(t.reshape(step, [shape[1 - time].to_i64(), shape[2].to_i64()])?)
+    }
+    steps
+}
+
+/// Joins `[batch, width]` values along a new dimension `dim`, which is 0 or 1.
+priv fn stack(mut t: torch.Tape, values: [torch.Var], dim: u64) -> torch.Var fails { torch.ShapeError } {
+    let parts: Vec<torch.Var> = []
+    for v in values {
+        let shape = t.shape(v).to_vec()
+        let (batch, width) = (shape[0].to_i64(), shape[1].to_i64())
+        parts.push(if dim == 0 { t.reshape(v, [1, batch, width])? } else { t.reshape(v, [batch, 1, width])? })
+    }
+    t.cat(parts, dim.to_i64())?
+}
+
+/// Entry `i` of a starting state of shape `[cells, batch, hidden]`, or zeros.
+priv fn start_of(r: Recurrent, mut t: torch.Tape, state: Option<torch.Var>, i: u64, batch: u64) -> torch.Var fails { torch.ShapeError } {
+    let .Some(all) = state else { return t.leaf(torch.Tensor.zeros([batch, r.hidden])) }
+    let one = t.narrow(all, 0, i.to_i64(), 1)?
+    t.reshape(one, [batch.to_i64(), r.hidden.to_i64()])?
+}
+
+/// The output and the final states for `x` of shape `[time, batch, inputs]`, or `[batch, time, inputs]`
+/// if `batch_first`, or `[time, inputs]` for a single sequence, whose results lack the batch too.
+/// States are `[cells, batch, hidden]` whatever `batch_first` says.
+priv fn run_module(r: Recurrent, mut t: torch.Tape, op: str, x: torch.Var, starts: [Option<torch.Var>]) -> (torch.Var, Vec<torch.Var>) fails { torch.ShapeError } {
+    let shape = t.shape(x).to_vec()
+    let single = shape.len() == 2
+    let batched = if single { t.reshape(x, [shape[0].to_i64(), 1, shape[1].to_i64()])? } else { x }
+    let time: u64 = if r.batch_first && !single { 1 } else { 0 }
+    let steps = split_steps(r, mut t, op, batched, time)?
+    let batch = t.shape(batched)[1 - time]
+    let count = r.cells.len()
+    let want: Vec<u64> = if single { [count, r.hidden] } else { [count, batch, r.hidden] }
+    for s in starts {
+        if s is .Some(v) {
+            if t.shape(v).to_vec() != want { fail torch.ShapeError.Mismatch { op: "$op state", left: want.clone(), right: t.shape(v).to_vec() } }
+        }
+    }
+    let states: Vec<State> = []
+    for i in 0..count {
+        let h = start_of(r, mut t, starts[0], i, batch)?
+        let c: Option<torch.Var> = if r.step == .LSTM { .Some(start_of(r, mut t, starts[1], i, batch)?) } else { .None }
+        states.push(State { h, c })
+    }
+    run_layers(r, mut t, mut steps, mut states)?
+    let out = stack(mut t, steps, time)?
+    let last: Vec<torch.Var> = [stack(mut t, [s.h for s in states], 0)?]
+    if r.step == .LSTM { last.push(stack(mut t, [s.c ?? s.h for s in states], 0)?) }
+    if !single { return (out, move last) }
+    let width = t.shape(out)[2].to_i64()
+    let flat = [t.reshape(v, [count.to_i64(), r.hidden.to_i64()])? for v in last]
+    (t.reshape(out, [-1, width])?, move flat)
+}
+
+/// `SequenceModel.run` for both networks. Fails for a network that reads both ways, whose outputs
+/// depend on later inputs.
+priv fn run_sequence(r: Recurrent, mut t: torch.Tape, op: str, x: torch.Var, mut cache: torch.Cache) -> torch.Var fails { torch.ShapeError } {
+    if r.directions != 1 { fail torch.ShapeError.Invalid { op: "bidirectional $op as a sequence model", shape: t.shape(x).to_vec() } }
+    let steps = split_steps(r, mut t, op, x, 1)?
+    let batch = t.shape(x)[0]
+    let states: Vec<State> = []
+    for _cell in r.cells {
+        let h = state_or_zeros(mut cache, mut t, batch, r.hidden)
+        let c: Option<torch.Var> = if r.step == .LSTM { .Some(state_or_zeros(mut cache, mut t, batch, r.hidden)) } else { .None }
+        states.push(State { h, c })
+    }
+    run_layers(r, mut t, mut steps, mut states)?
+    for s in states {
+        cache.keep(s.h)
+        if s.c is .Some(c) { cache.keep(c) }
+    }
+    stack(mut t, steps, 1)?
+}

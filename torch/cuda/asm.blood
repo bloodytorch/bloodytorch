@@ -1,0 +1,237 @@
+/// Writes GPU programs in PTX, NVIDIA's portable assembly, one kernel at a time.
+///
+/// Every value gets a new register, named by its text: `%r` holds 32-bit whole numbers, `%f`
+/// floats, `%d` addresses and `%p` conditions. A kernel runs in blocks of `BLOCK` threads, and its
+/// arguments are 64-bit words.
+namespace torch.cuda
+
+pub struct Asm { text: std.bytes.Bytes, body: std.bytes.Bytes, next: u64 }
+
+priv const HEADER: str = ".version 7.0\n.target sm_60\n.address_size 64\n"
+
+pub fn Asm.new() -> Asm {
+    let a = Asm { text: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), next: 0 }
+    a.text.push_str(HEADER)
+    a
+}
+
+pub fn Asm.line(mut a: Asm, s: str) {
+    a.body.push_str(s)
+    a.body.push_str("\n")
+}
+
+pub fn Asm.fresh(mut a: Asm, kind: str) -> str {
+    a.next += 1
+    "%$kind${a.next}"
+}
+
+/// `op result, args;` with a new result register of `kind`.
+pub fn Asm.make(mut a: Asm, kind: str, op: str, args: str) -> str {
+    let r = a.fresh(kind)
+    a.line("$op $r, $args;")
+    r
+}
+
+/// Ends the kernel `name`, whose body has been written so far.
+pub fn Asm.finish(mut a: Asm, name: str) {
+    let n = a.next + 1
+    a.text.push_str(".visible .entry $name(.param .align 8 .b8 args[128]) {\n.reg .b32 %r<$n>;\n.reg .f32 %f<$n>;\n.reg .b64 %d<$n>;\n.reg .pred %p<$n>;\n.shared .align 4 .b8 shared[1024];\n")
+    a.text.push_bytes(a.body.view_of())
+    a.text.push_str("done:\nret;\n}\n")
+    a.body = std.bytes.Bytes.new()
+    a.next = 0
+}
+
+pub fn Asm.int_arg(mut a: Asm, i: u64) -> str { a.make("r", "ld.param.u32", "[args+${8 * i}]") }
+
+pub fn Asm.float_arg(mut a: Asm, i: u64) -> str { a.make("f", "ld.param.f32", "[args+${8 * i}]") }
+
+pub fn Asm.pointer_arg(mut a: Asm, i: u64) -> str {
+    let d = a.make("d", "ld.param.u64", "[args+${8 * i}]")
+    a.make("d", "cvta.to.global.u64", d)
+}
+
+// Whole-number arithmetic. Operands are registers or numbers.
+pub fn Asm.add(mut a: Asm, x: str, y: str) -> str { a.make("r", "add.u32", "$x, $y") }
+pub fn Asm.sub(mut a: Asm, x: str, y: str) -> str { a.make("r", "sub.u32", "$x, $y") }
+pub fn Asm.mul(mut a: Asm, x: str, y: str) -> str { a.make("r", "mul.lo.u32", "$x, $y") }
+/// `x * y + z`.
+pub fn Asm.mad(mut a: Asm, x: str, y: str, z: str) -> str { a.make("r", "mad.lo.u32", "$x, $y, $z") }
+pub fn Asm.div(mut a: Asm, x: str, y: str) -> str { a.make("r", "div.u32", "$x, $y") }
+pub fn Asm.rem(mut a: Asm, x: str, y: str) -> str { a.make("r", "rem.u32", "$x, $y") }
+/// A condition such as `lt`, `ge`, `eq` between whole numbers.
+pub fn Asm.test(mut a: Asm, how: str, x: str, y: str) -> str { a.make("p", "setp.$how.u32", "$x, $y") }
+
+/// Float arithmetic: `op` is `add`, `sub`, `mul`, `max` or `div`.
+pub fn Asm.float(mut a: Asm, op: str, x: str, y: str) -> str { a.make("f", if op == "div" { "div.rn.f32" } else { "$op.f32" }, "$x, $y") }
+/// `x * y + z`, rounded once.
+pub fn Asm.fma(mut a: Asm, x: str, y: str, z: str) -> str { a.make("f", "fma.rn.f32", "$x, $y, $z") }
+pub fn Asm.float_test(mut a: Asm, how: str, x: str, y: str) -> str { a.make("p", "setp.$how.f32", "$x, $y") }
+pub fn Asm.choose(mut a: Asm, if_true: str, if_false: str, p: str) -> str { a.make("f", "selp.f32", "$if_true, $if_false, $p") }
+
+/// A float constant.
+priv fn lit(x: f32) -> str {
+    let s: str = "0f"
+    s.push_hex_u64(x.to_bits().to_u64(), 8)
+    s
+}
+
+pub fn Asm.address(mut a: Asm, base: str, index: str) -> str { a.make("d", "mad.wide.u32", "$index, 4, $base") }
+
+/// Element `index` of the floats at `base`.
+pub fn Asm.load(mut a: Asm, base: str, index: str) -> str {
+    let at = a.address(base, index)
+    a.make("f", "ld.global.f32", "[$at]")
+}
+
+pub fn Asm.load_int(mut a: Asm, base: str, index: str) -> str {
+    let at = a.address(base, index)
+    a.make("r", "ld.global.u32", "[$at]")
+}
+
+pub fn Asm.store(mut a: Asm, base: str, index: str, value: str) {
+    let at = a.address(base, index)
+    a.line("st.global.f32 [$at], $value;")
+}
+
+/// Adds `value` to an element that no other thread changes.
+pub fn Asm.accumulate(mut a: Asm, base: str, index: str, value: str) {
+    let at = a.address(base, index)
+    let old = a.make("f", "ld.global.f32", "[$at]")
+    let sum = a.float("add", old, value)
+    a.line("st.global.f32 [$at], $sum;")
+}
+
+/// Leaves the kernel if `p` holds.
+pub fn Asm.stop_if(mut a: Asm, p: str) { a.line("@$p bra done;") }
+
+/// This thread's number among all blocks. Leaves the kernel if that isn't below `count`.
+pub fn Asm.thread(mut a: Asm, count: str) -> str {
+    let block = a.make("r", "mov.u32", "%ctaid.x")
+    let inner = a.make("r", "mov.u32", "%tid.x")
+    let id = a.mad(block, "$BLOCK", inner)
+    let p = a.test("ge", id, count)
+    a.stop_if(p)
+    id
+}
+
+/// A float that a loop can change.
+pub fn Asm.variable(mut a: Asm, start: str) -> str { a.make("f", "mov.f32", start) }
+pub fn Asm.assign(mut a: Asm, variable: str, value: str) { a.line("mov.f32 $variable, $value;") }
+
+/// A loop whose `index` goes from a start to below an end.
+pub struct Loop { index: str, step: str, top: str, bottom: str }
+
+pub fn Asm.begin_loop(mut a: Asm, from: str, end: str, step: str) -> Loop {
+    let index = a.make("r", "mov.u32", from)
+    let n = a.next
+    let l = Loop { index, step: step.clone(), top: "top$n", bottom: "bottom$n" }
+    a.line("${l.top}:")
+    let p = a.test("ge", l.index, end)
+    a.line("@$p bra ${l.bottom};")
+    l
+}
+
+pub fn Asm.end_loop(mut a: Asm, l: Loop) {
+    a.line("add.u32 ${l.index}, ${l.index}, ${l.step};")
+    a.line("bra ${l.top};")
+    a.line("${l.bottom}:")
+}
+
+/// Combines `value` over all threads of the block with `op`, and gives every thread the result.
+pub fn Asm.block_reduce(mut a: Asm, op: str, value: str) -> str {
+    let tid = a.make("r", "mov.u32", "%tid.x")
+    let base = a.make("d", "mov.u64", "shared")
+    let at = a.address(base, tid)
+    a.line("st.shared.f32 [$at], $value;")
+    let half = BLOCK / 2
+    while half > 0 {
+        let p = a.test("ge", tid, "$half")
+        a.line("bar.sync 0;")
+        let skip = "skip${a.next}"
+        a.line("@$p bra $skip;")
+        let mine = a.make("f", "ld.shared.f32", "[$at]")
+        let other = a.make("f", "ld.shared.f32", "[$at+${4 * half}]")
+        let both = a.float(op, mine, other)
+        a.line("st.shared.f32 [$at], $both;")
+        a.line("$skip:")
+        half /= 2
+    }
+    a.line("bar.sync 0;")
+    let out = a.make("f", "ld.shared.f32", "[$base]")
+    // Keeps the next reduction from writing before every thread has read this one.
+    a.line("bar.sync 0;")
+    out
+}
+
+/// `e` to the power `x`. Results below about 1e-38 become 0, and above about 3e38 infinity.
+pub fn Asm.exp(mut a: Asm, x: str) -> str {
+    // Choosing instead of `max` and `min`, which would turn NaN into the bound. Infinity has to
+    // go, because the correction below would subtract it from itself.
+    let under = a.float_test("lt", x, lit(-150.0f32))
+    let raised = a.choose(lit(-150.0f32), x, under)
+    let over = a.float_test("gt", raised, lit(150.0f32))
+    let low = a.choose(lit(150.0f32), raised, over)
+    // `x * log2(e)` as a rounded value and what rounding lost, for full precision.
+    let whole = a.float("mul", low, lit(1.442695f32))
+    let minus = a.make("f", "neg.f32", whole)
+    let lost = a.fma(low, lit(1.442695f32), minus)
+    let more = a.fma(low, lit(0.000000019259630f32), lost)
+    let power = a.make("f", "ex2.approx.f32", whole)
+    let fix = a.fma(more, lit(0.6931472f32), lit(1.0f32))
+    a.float("mul", power, fix)
+}
+
+pub fn Asm.ln(mut a: Asm, x: str) -> str {
+    let l = a.make("f", "lg2.approx.f32", x)
+    a.float("mul", l, lit(0.6931472f32))
+}
+
+pub fn Asm.negate(mut a: Asm, x: str) -> str { a.make("f", "neg.f32", x) }
+
+/// `1 / (1 + exp(-x))`.
+pub fn Asm.logistic(mut a: Asm, x: str) -> str {
+    let m = a.negate(x)
+    let e = a.exp(m)
+    let d = a.float("add", e, lit(1.0f32))
+    a.float("div", lit(1.0f32), d)
+}
+
+pub fn Asm.tanh(mut a: Asm, x: str) -> str {
+    // `2 * logistic(2x) - 1`.
+    let twice = a.float("add", x, x)
+    let s = a.logistic(twice)
+    a.fma(s, lit(2.0f32), lit(-1.0f32))
+}
+
+/// `ln(1 + exp(x))`.
+pub fn Asm.softplus(mut a: Asm, x: str) -> str {
+    let size = a.make("f", "abs.f32", x)
+    let m = a.negate(size)
+    let e = a.exp(m)
+    let one = a.float("add", e, lit(1.0f32))
+    let l = a.ln(one)
+    let top = a.float("max", x, lit(0.0f32))
+    a.float("add", top, l)
+}
+
+/// The normal distribution function, from the approximation of `erfc` in Numerical Recipes, whose
+/// relative error is below 1.2e-7.
+pub fn Asm.normal_cdf(mut a: Asm, x: str) -> str {
+    let z0 = a.float("mul", x, lit(0.70710678f32))
+    let z = a.make("f", "abs.f32", z0)
+    let below = a.fma(z, lit(0.5f32), lit(1.0f32))
+    let t = a.float("div", lit(1.0f32), below)
+    let factors: [f32; 9] = [0.17087277f32, -0.82215223f32, 1.48851587f32, -1.13520398f32, 0.27886807f32, -0.18628806f32, 0.09678418f32, 0.37409196f32, 1.00002368f32]
+    let sum = a.variable(lit(factors[0]))
+    for i in 1..9 { a.line("fma.rn.f32 $sum, $sum, $t, ${lit(factors[i])};") }
+    let tail = a.fma(sum, t, lit(-1.26551223f32))
+    let minus = a.negate(z)
+    let power = a.fma(minus, z, tail)
+    let e = a.exp(power)
+    let half = a.float("mul", t, lit(0.5f32))
+    let upper = a.float("mul", half, e)
+    let lower = a.float("sub", lit(1.0f32), upper)
+    let p = a.float_test("gt", x, lit(0.0f32))
+    a.choose(lower, upper, p)
+}

@@ -1,0 +1,398 @@
+namespace torch
+
+/// `f` applied to `xs`, 8 at a time.
+priv fn lanes_of(xs: [f32], f: (simd<f32, 8>) -> simd<f32, 8>) -> Vec<f32> {
+    let out = Vec.filled<f32>(xs.len(), 0.0f32)
+    map_lanes(xs, mut out, f)
+    out
+}
+
+/// Whether `got` is within `atol + rtol * |want|` of `want`. NaN matches only NaN, and an infinity
+/// only itself.
+priv fn near(got: f32, want: f32, rtol: f32, atol: f32) -> bool {
+    if want.is_nan() { return got.is_nan() }
+    if !want.is_finite() { return got == want }
+    (got - want).abs() <= atol + rtol * want.abs()
+}
+
+test "exp8 stays within 4 ulps of std.f32.exp and keeps its special values" {
+    let xs: Vec<f32> = [-87.0f32 + i.to_f32() * 0.173f32 for i in 0..1015u64]
+    let got = lanes_of(xs) { v => exp8(v) }
+    for i in 0..xs.len() { assert near(got[i], std.f32.exp(xs[i]), 4.0f32 * std.f32.EPSILON, 0.0f32) }
+    let edges: Vec<f32> = [0.0f32, -0.0f32, std.f32.INFINITY, -std.f32.INFINITY, std.f32.NAN, 89.0f32, 88.72f32, -88.0f32, -104.0f32]
+    let want: Vec<f32> = [1.0f32, 1.0f32, std.f32.INFINITY, 0.0f32, std.f32.NAN, std.f32.INFINITY, std.f32.exp(88.72f32), 0.0f32, 0.0f32]
+    let e = lanes_of(edges) { v => exp8(v) }
+    for i in 0..edges.len() { assert near(e[i], want[i], 4.0f32 * std.f32.EPSILON, 0.0f32) }
+    // tanh8 joins its polynomial at 0.625, and erfc8 is within 4e-7 everywhere.
+    let ts: Vec<f32> = [-12.0f32 + i.to_f32() * 0.0371f32 for i in 0..647u64]
+    let th = lanes_of(ts) { v => tanh8(v) }
+    let ec = lanes_of(ts) { v => erfc8(v) }
+    for i in 0..ts.len() {
+        assert near(th[i], std.f32.tanh(ts[i]), 4.0f32 * std.f32.EPSILON, 0.0f32)
+        assert near(ec[i], std.f32.erfc(ts[i]), 0.0f32, 0.0000004f32)
+    }
+    let joins = lanes_of([0.625f32, -0.625f32, 0.62500006f32, -0.62500006f32, std.f32.INFINITY, -std.f32.INFINITY, std.f32.NAN]) { v => tanh8(v) }
+    assert near(joins[0], std.f32.tanh(0.625f32), 4.0f32 * std.f32.EPSILON, 0.0f32) && near(joins[2], std.f32.tanh(0.62500006f32), 4.0f32 * std.f32.EPSILON, 0.0f32)
+    assert joins[1] == -joins[0] && joins[3] == -joins[2]
+    assert joins[4] == 1.0f32 && joins[5] == -1.0f32 && joins[6].is_nan()
+}
+
+test "activations and their slopes give the same values 8 at a time as one at a time" {
+    let rng = std.rand.seeded(7)
+    // Two whole groups of 8 and a tail of 3, with special values in both.
+    let xs = Tensor.randn([19], 4.0f32, mut rng).data
+    let specials: Vec<(u64, f32)> = [(2, 0.0f32), (3, -0.0f32), (5, std.f32.INFINITY), (6, -std.f32.INFINITY), (7, std.f32.NAN), (16, std.f32.NAN), (17, std.f32.INFINITY), (18, -0.0f32)]
+    for s in specials { xs[s.0] = s.1 }
+    let g = Tensor.randn([19], 1.0f32, mut rng).data
+    let start = Tensor.randn([19], 1.0f32, mut rng).data
+    let kinds: Vec<Activation> = [.Identity, .Relu, .LeakyRelu(0.01f32), .Elu(1.0f32), .Gelu, .GeluTanh, .Silu, .Mish, .Softplus, .Tanh, .Sigmoid]
+    for k in kinds {
+        let ys: Vec<f32> = [k.apply(x) for x in xs]
+        let got = activate_all(k, xs)
+        let dx = start.clone()
+        add_activation_slope(k, xs, ys, g, mut dx)
+        for i in 0..xs.len() {
+            assert near(got[i], ys[i], 0.00001f32, 0.000001f32)
+            assert near(dx[i], start[i] + g[i] * activation_slope(k, xs[i], ys[i]), 0.00001f32, 0.000001f32)
+        }
+    }
+}
+
+test "softmax rows, row losses and row statistics agree with plain sums at every width" {
+    let rng = std.rand.seeded(11)
+    for width in [1u64, 7, 8, 9, 33] {
+        let x = Tensor.randn([3 * width], 3.0f32, mut rng).data
+        let probs = x.clone()
+        softmax_rows(mut probs, width)
+        for r in 0..3u64 {
+            let row = x[r * width..(r + 1) * width]
+            let top = row[0]
+            for v in row { top = std.f32.max(top, v) }
+            let total = 0.0f32
+            for v in row { total += std.f32.exp(v - top) }
+            let sum = 0.0f32
+            for i in 0..width {
+                let p = probs[r * width + i]
+                assert near(p, std.f32.exp(row[i] - top) / total, 0.00001f32, 0.000001f32)
+                sum += p
+            }
+            assert (sum - 1.0f32).abs() <= 0.000001f32
+            let target = r % width
+            assert near(row_loss(row, target), std.f32.ln(total) + top - row[target], 0.00001f32, 0.000001f32)
+            let mean = 0.0f32
+            for v in row { mean += v }
+            mean /= width.to_f32()
+            let variance = 0.0f32
+            for v in row { variance += (v - mean) * (v - mean) }
+            let (got_mean, got_inv) = row_stats(row, 0.00001f32)
+            assert near(got_mean, mean, 0.00001f32, 0.000001f32)
+            assert near(got_inv, 1.0f32 / (variance / width.to_f32() + 0.00001f32).sqrt(), 0.00001f32, 0.000001f32)
+        }
+    }
+}
+
+test "add, sub and mul repeat a shorter right side 8 at a time, forward and backward" {
+    let rng = std.rand.seeded(13)
+    // Same length; rows of 11 (8 and a tail of 3); rows of 5; one value.
+    let cases: Vec<(Vec<u64>, Vec<u64>)> = [([19u64], [19u64]), ([3u64, 11], [11u64]), ([4u64, 5], [5u64]), ([19u64], [])]
+    for c in cases {
+        for k in 0..3u64 {
+            let a = Tensor.randn(c.0, 1.0f32, mut rng)
+            let b = Tensor.randn(c.1, 1.0f32, mut rng)
+            let w = Tensor.randn(c.0, 1.0f32, mut rng)
+            let (x, y, ws) = (a.data.clone(), b.data.clone(), w.data.clone())
+            let p = Params.new()
+            let t = p.tape()
+            let (va, vb, vw) = (t.leaf(move a), t.leaf(move b), t.leaf(move w))
+            let out = if k == 0 { t.add(va, vb)? } else if k == 1 { t.sub(va, vb)? } else { t.mul(va, vb)? }
+            t.backward(t.sum(t.mul(out, vw)?))?
+            let n = y.len()
+            let want_db = Vec.filled<f32>(n, 0.0f32)
+            for i in 0..x.len() {
+                let j = i % n
+                let (value, da, db) = if k == 0 { (x[i] + y[j], ws[i], ws[i]) } else if k == 1 { (x[i] - y[j], ws[i], -ws[i]) } else { (x[i] * y[j], ws[i] * y[j], ws[i] * x[i]) }
+                assert near(t.value(out).data[i], value, 0.00001f32, 0.000001f32)
+                assert near(t.grad(va)[i], da, 0.00001f32, 0.000001f32)
+                want_db[j] += db
+            }
+            for j in 0..n { assert near(t.grad(vb)[j], want_db[j], 0.00001f32, 0.000001f32) }
+        }
+    }
+}
+
+/// The place of the multi-index `at` in a row-major tensor of `shape`.
+priv fn flat_index(at: [u64], shape: [u64]) -> u64 {
+    let i: u64 = 0
+    for d in 0..shape.len() { i = i * shape[d] + at[d] }
+    i
+}
+
+/// The multi-index of place `i` in a row-major tensor of `shape`.
+priv fn multi_index(i: u64, shape: [u64]) -> Vec<u64> {
+    let at = Vec.filled<u64>(shape.len(), 0)
+    let rest = i
+    for back in 0..shape.len() {
+        let d = shape.len() - 1 - back
+        at[d] = rest % shape[d]
+        rest /= shape[d]
+    }
+    at
+}
+
+test "layer norm, rms norm and the causal mask give what plain loops give, values and gradients" {
+    let rng = std.rand.seeded(17)
+    let rows: u64 = 3
+    for width in [1u64, 7, 9, 33] {
+        let x = Tensor.randn([rows, width], 2.0f32, mut rng)
+        let gain = Tensor.randn([width], 1.0f32, mut rng)
+        let bias = Tensor.randn([width], 1.0f32, mut rng)
+        let w = Tensor.randn([rows, width], 1.0f32, mut rng)
+        for rms in [false, true] {
+            let (xs, gs, bs, ws) = (x.data.clone(), gain.data.clone(), bias.data.clone(), w.data.clone())
+            let p = Params.new()
+            let t = p.tape()
+            let (vx, vg, vb, vw) = (t.leaf(x.clone()), t.leaf(gain.clone()), t.leaf(bias.clone()), t.leaf(w.clone()))
+            let y = if rms { t.rms_norm(vx, vg)? } else { t.layer_norm(vx, vg, vb)? }
+            t.backward(t.sum(t.mul(y, vw)?))?
+            let (want_dg, want_db) = (Vec.filled<f32>(width, 0.0f32), Vec.filled<f32>(width, 0.0f32))
+            for r in 0..rows {
+                let at = r * width
+                let n = width.to_f32()
+                let (mean, total) = (0.0f32, 0.0f32)
+                if !rms {
+                    for i in 0..width { mean += xs[at + i] }
+                    mean /= n
+                }
+                for i in 0..width { total += (xs[at + i] - mean) * (xs[at + i] - mean) }
+                let inv = 1.0f32 / (total / n + (if rms { 0.00000011920929f32 } else { 0.00001f32 })).sqrt()
+                let (mean_h, mean_hz) = (0.0f32, 0.0f32)
+                for i in 0..width {
+                    let z = (xs[at + i] - mean) * inv
+                    let h = ws[at + i] * gs[i]
+                    assert near(t.value(y).data[at + i], if rms { z * gs[i] } else { z * gs[i] + bs[i] }, 0.00001f32, 0.000001f32)
+                    want_dg[i] += ws[at + i] * z
+                    want_db[i] += ws[at + i]
+                    mean_h += h
+                    mean_hz += h * z
+                }
+                mean_h /= n
+                mean_hz /= n
+                for i in 0..width {
+                    let z = (xs[at + i] - mean) * inv
+                    let want = inv * (ws[at + i] * gs[i] - (if rms { 0.0f32 } else { mean_h }) - z * mean_hz)
+                    assert near(t.grad(vx)[at + i], want, 0.0001f32, 0.00001f32)
+                }
+            }
+            for i in 0..width {
+                assert near(t.grad(vg)[i], want_dg[i], 0.0001f32, 0.00001f32)
+                if !rms { assert near(t.grad(vb)[i], want_db[i], 0.00001f32, 0.000001f32) }
+            }
+        }
+    }
+    // Cached masks have more keys than queries. A kept input of minus infinity passes nothing back.
+    for s in [(3u64, 9u64), (9u64, 9u64), (1u64, 33u64), (33u64, 33u64)] {
+        let (queries, keys) = s
+        let x = Tensor.randn([2, queries, keys], 1.0f32, mut rng)
+        x.data[keys] = -std.f32.INFINITY
+        let w = Tensor.randn([2, queries, keys], 1.0f32, mut rng)
+        let (xs, ws) = (x.data.clone(), w.data.clone())
+        let p = Params.new()
+        let t = p.tape()
+        let (vx, vw) = (t.leaf(move x), t.leaf(move w))
+        let y = t.causal_mask(vx)?
+        t.backward(t.sum(t.mul(y, vw)?))?
+        for i in 0..xs.len() {
+            let masked = i % keys > i / keys % queries + (keys - queries)
+            assert t.value(y).data[i] == (if masked { -std.f32.INFINITY } else { xs[i] })
+            assert t.grad(vx)[i] == (if masked || xs[i] == -std.f32.INFINITY { 0.0f32 } else { ws[i] })
+        }
+    }
+}
+
+test "dropout's 8-lane hash keeps exactly the elements the scalar one keeps" {
+    for seed in [0u32, 12345, 4000000000] {
+        for rate in [0.1f32, 0.5f32, 0.9f32] {
+            let cut = dropout_cut(rate)
+            for at in [0u64, 8, 1003, 4294967280] {
+                let keeps = dropout_keeps8(seed, at, cut)
+                for i in 0..8u64 { assert keeps.lane(i) == dropout_keeps(seed, at + i, cut) }
+            }
+        }
+    }
+}
+
+test "copies and the cross-entropy gradient give what plain loops give at every width" {
+    let rng = std.rand.seeded(19)
+    let shape: Vec<u64> = [2, 9, 3, 33]
+    for dims in [(1u64, 2u64), (2u64, 3u64), (0u64, 3u64)] {
+        let x = Tensor.randn(shape, 1.0f32, mut rng)
+        let xs = x.data.clone()
+        let p = Params.new()
+        let t = p.tape()
+        let vx = t.leaf(move x)
+        let y = t.transpose(vx, dims.0.to_i64(), dims.1.to_i64())?
+        let w = Tensor.randn(t.shape(y), 1.0f32, mut rng)
+        let ws = w.data.clone()
+        let vw = t.leaf(move w)
+        t.backward(t.sum(t.mul(y, vw)?))?
+        let out_shape = t.shape(y).to_vec()
+        for i in 0..xs.len() {
+            let at = multi_index(i, shape)
+            let (a, b) = (at[dims.0], at[dims.1])
+            at[dims.0] = b
+            at[dims.1] = a
+            let j = flat_index(at, out_shape)
+            assert t.value(y).data[j] == xs[i] && t.grad(vx)[i] == ws[j]
+        }
+    }
+    // A slice of a concatenation is the part it came from; an embedding is the rows it names.
+    let a = Tensor.randn([2, 4, 33], 1.0f32, mut rng)
+    let b = Tensor.randn([2, 5, 33], 1.0f32, mut rng)
+    let table = Tensor.randn([7, 9], 1.0f32, mut rng)
+    let (av, bv, tv) = (a.data.clone(), b.data.clone(), table.data.clone())
+    let p = Params.new()
+    let t = p.tape()
+    let (va, vb, vt) = (t.leaf(move a), t.leaf(move b), t.leaf(move table))
+    let joined = t.cat([va, vb], 1)?
+    let back = t.narrow(joined, 1, 4, 5)?
+    let ids: Vec<u64> = [3, 0, 6, 3]
+    let rows = t.embedding(vt, ids)?
+    t.backward(t.add(t.sum(t.scale(back, 2.0f32)), t.sum(rows))?)?
+    assert t.value(back).data == bv
+    for i in 0..av.len() { assert t.grad(va)[i] == 0.0f32 }
+    for i in 0..bv.len() { assert t.grad(vb)[i] == 2.0f32 }
+    for r in 0..ids.len() {
+        for c in 0..9u64 { assert t.value(rows).data[r * 9 + c] == tv[ids[r] * 9 + c] }
+    }
+    for c in 0..9u64 { assert t.grad(vt)[3 * 9 + c] == 2.0f32 && t.grad(vt)[1 * 9 + c] == 0.0f32 }
+    // The gradient of the mean cross-entropy is (softmax - one-hot) / rows.
+    for classes in [1u64, 7, 9, 33] {
+        let logits = Tensor.randn([4, classes], 3.0f32, mut rng)
+        let xs = logits.data.clone()
+        let targets: Vec<u64> = [r * 5 % classes for r in 0..4u64]
+        let p = Params.new()
+        let t = p.tape()
+        let vl = t.leaf(move logits)
+        t.backward(t.cross_entropy(vl, targets)?)?
+        for r in 0..4u64 {
+            let row = xs[r * classes..(r + 1) * classes]
+            let top = row[0]
+            for v in row { top = std.f32.max(top, v) }
+            let total = 0.0f32
+            for v in row { total += std.f32.exp(v - top) }
+            for c in 0..classes {
+                let want = (std.f32.exp(row[c] - top) / total - (if c == targets[r] { 1.0f32 } else { 0.0f32 })) / 4.0f32
+                assert near(t.grad(vl)[r * classes + c], want, 0.00001f32, 0.000001f32)
+            }
+        }
+    }
+}
+
+/// Inputs for the test below: rows of 19, two whole groups of 8 and 3 left over.
+priv const SPECIAL_ROWS: u64 = 9
+priv const SPECIAL_WIDTH: u64 = 19
+
+priv fn plain_values(seed: u64, n: u64) -> Vec<f32> { [((i * 37 + seed * 11) % 23).to_f32() * 0.37f32 - 4.0f32 for i in 0..n] }
+
+/// Row 0 keeps none. The others get NaN, +inf and -inf in a whole group, in lane 0 and in the
+/// leftover lanes, and row 7 is -inf throughout.
+priv fn add_specials(mut xs: Vec<f32>) {
+    let (nan, inf, w) = (std.f32.NAN, std.f32.INFINITY, SPECIAL_WIDTH)
+    xs[1 * w + 3] = nan
+    xs[2 * w + 17] = nan
+    xs[3 * w + 5] = inf
+    xs[4 * w + 18] = -inf
+    xs[5 * w + 16] = inf
+    xs[5 * w + 2] = -inf
+    xs[6 * w] = nan
+    for i in 0..w { xs[7 * w + i] = -inf }
+    xs[8 * w + 9] = inf
+    xs[8 * w + 10] = -inf
+}
+
+/// `h` followed by the length of `xs` and, for each value, 0 if finite, 1 for NaN, 2 for +inf and
+/// 3 for -inf: FNV-1a.
+@overflow(wrap)
+priv fn add_classes(h: u64, xs: [f32]) -> u64 {
+    let d = (h ^ xs.len()) * 0x100000001b3
+    for x in xs {
+        let c: u64 = if x.is_nan() { 1 } else if x == std.f32.INFINITY { 2 } else if x == -std.f32.INFINITY { 3 } else { 0 }
+        d = (d ^ c) * 0x100000001b3
+    }
+    d
+}
+
+/// Runs `op` on `x` ([9, 19]), `r` ([19]) and `y` ([9, 19]) on a training tape, then backward from
+/// the sum of the output times `w`. Once with the special values in `x`, once in `w` and `r`, so
+/// in the gradient that flows back. Gives `add_classes` of the output and the three gradients.
+priv fn special_classes(op: (mut Tape, Var, Var, Var) -> Var fails E) -> u64 fails { ShapeError, E } {
+    let n = SPECIAL_ROWS * SPECIAL_WIDTH
+    let h: u64 = 0xcbf29ce484222325
+    for specials_in_x in [true, false] {
+        let (xs, ys, ws, rs) = (plain_values(1, n), plain_values(2, n), plain_values(3, n), plain_values(4, SPECIAL_WIDTH))
+        if specials_in_x {
+            add_specials(mut xs)
+        } else {
+            add_specials(mut ws)
+            rs[3] = std.f32.NAN
+            rs[17] = std.f32.INFINITY
+            rs[18] = -std.f32.INFINITY
+        }
+        let p = Params.new()
+        let t = p.training_tape(5)
+        let x = t.leaf(Tensor.from_vec([SPECIAL_ROWS, SPECIAL_WIDTH], move xs)?)
+        let r = t.leaf(Tensor.from_vec([SPECIAL_WIDTH], move rs)?)
+        let y = t.leaf(Tensor.from_vec([SPECIAL_ROWS, SPECIAL_WIDTH], move ys)?)
+        let out = op(mut t, x, r, y)?
+        let shape = t.shape(out).to_vec()
+        let loss = if shape.len() == 0 { t.scale(out, 1.5f32) } else {
+            let wv = t.leaf(Tensor.from_vec(shape, move ws)?)
+            t.sum(t.mul(out, wv)?)
+        }
+        t.backward(loss)?
+        h = add_classes(h, t.value(out).data)
+        h = add_classes(h, t.grad(x))
+        h = add_classes(h, t.grad(r))
+        h = add_classes(h, t.grad(y))
+    }
+    h
+}
+
+test "NaN and infinities come out where they did one value at a time, in whole groups and in leftover lanes" {
+    let got: Vec<u64> = []
+    let kinds: Vec<Activation> = [.Identity, .Relu, .LeakyRelu(0.01f32), .Elu(1.0f32), .Gelu, .GeluTanh, .Silu, .Mish, .Softplus, .Tanh, .Sigmoid]
+    for k in 0..kinds.len() {
+        let kind = kinds[k]
+        got.push(special_classes() { mut t, x, _r, _y => t.activate(x, kind) }?)
+    }
+    let targets: Vec<u64> = [r * 2 % SPECIAL_WIDTH for r in 0..SPECIAL_ROWS]
+    got.push(special_classes() { mut t, x, _r, _y => t.softmax(x)? }?)
+    got.push(special_classes() { mut t, x, _r, _y => t.cross_entropy(x, targets)? }?)
+    got.push(special_classes() { mut t, x, r, _y => t.layer_norm(x, r, r)? }?)
+    got.push(special_classes() { mut t, x, r, _y => t.rms_norm(x, r)? }?)
+    got.push(special_classes() { mut t, x, _r, _y => t.causal_mask(x)? }?)
+    got.push(special_classes() { mut t, x, _r, _y => t.dropout(x, 0.3f32)? }?)
+    got.push(special_classes() { mut t, x, _r, _y => t.sum(x) }?)
+    got.push(special_classes() { mut t, x, _r, _y => t.scale(x, 1.5f32) }?)
+    got.push(special_classes() { mut t, x, r, _y => t.add(x, r)? }?)
+    got.push(special_classes() { mut t, x, r, _y => t.sub(x, r)? }?)
+    got.push(special_classes() { mut t, x, r, _y => t.mul(x, r)? }?)
+    got.push(special_classes() { mut t, x, _r, y => t.add(x, y)? }?)
+    got.push(special_classes() { mut t, x, _r, y => t.sub(x, y)? }?)
+    got.push(special_classes() { mut t, x, _r, y => t.mul(x, y)? }?)
+    got.push(special_classes() { mut t, x, _r, _y => t.transpose(x, 0, 1)? }?)
+    // From the same inputs in the version of 29 December 2026, where every one of these loops took one value at a time:
+    // the 11 activations in the order above, then softmax, cross-entropy, layer norm, rms norm,
+    // the causal mask, dropout, sum, scale, add, sub and mul by a row, add, sub and mul, and
+    // transpose. Each case has between 1 and 540 values that aren't finite.
+    let want: Vec<u64> = [
+        18257456749240197201, 9993033861867030349, 18257456749240197201, 10831829488718632398
+        16624605216134198017, 16624605216134198017, 5166183357154974630, 5166183357154974630
+        10831829488718632398, 171686730757280284, 171686730757280284
+        6348055238432708771, 11321239525545768603, 14214250578781113740, 524626167667120414
+        3640181187293034489, 12175893366717791333, 3060401736873267326, 18257456749240197201
+        8886566562640969790, 5260681509999331035, 11875892608019746362
+        4530076030483026476, 6132082871487893873, 12001083640620808191, 4936915969350239997
+    ]
+    assert got == want
+}

@@ -1,0 +1,20 @@
+/// The pieces of `torch.nn` that this package's models start or use differently.
+namespace torch.models
+
+/// The linear layer inside this package's models, which starts with normal weights of standard
+/// deviation `1 / sqrt(inputs)` and a bias of 0.
+priv fn normal_linear(mut p: torch.Params, name: str, inputs: u64, outputs: u64, bias: bool, mut rng: std.rand.Rng) -> torch.nn.Linear requires inputs > 0 {
+    // Drawn as `[inputs, outputs]`, so that a seed gives the model it always gave.
+    let value = if p.is_blank() { torch.Tensor { shape: [outputs, inputs], data: [] } } else { torch.Tensor.randn([inputs, outputs], 1.0f32 / inputs.to_f32().sqrt(), mut rng).transpose(0, 1) }
+    let weight = p.add("${name}.weight", move value)
+    p.mark_linear(weight)
+    torch.nn.Linear { weight, bias: if bias { .Some(p.add_full("${name}.bias", [outputs], 0.0f32)) } else { .None } }
+}
+
+/// Embeds `batch` equally long sequences laid end to end, as `[batch, time, width]`.
+priv fn embed_batch(e: torch.nn.Embedding, mut t: torch.Tape, op: str, ids: [u64], batch: u64) -> torch.Var fails { torch.ShapeError } {
+    if batch == 0 || ids.len() == 0 || ids.len() % batch != 0 { fail torch.ShapeError.Invalid { op: op.clone(), shape: [batch, ids.len()] } }
+    let flat = e.forward(mut t, ids)?
+    let width = t.shape(flat)[1]
+    t.reshape(flat, [batch.to_i64(), (ids.len() / batch).to_i64(), width.to_i64()])?
+}
