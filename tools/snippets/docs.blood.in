@@ -223,3 +223,33 @@ priv fn nn_transformer() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoE
     assert t.shape(y).to_vec() == [5, 2, 16]
     // <<<
 }
+
+priv fn threads_1() needs { std.tasks.Tasks } fails { torch.ShapeError } {
+    // >>> torch/threads/README.md#1
+    let rng = std.rand.seeded(1)
+    let params = torch.Params.new()
+    let config = torch.models.TransformerConfig { width: 32, heads: 2, layers: 1, context: 8 }
+    let body = torch.models.Decoder.new(mut params, "decoder", config, mut rng)
+    let model = torch.models.LanguageModel.new<torch.models.Decoder>(mut params, 10, 32, move body, mut rng)
+    let opt = torch.optim.Adam.new(params, torch.optim.AdamOptions { lr: 0.001f32 })
+    provide { std.tasks.PoolTasks } {
+        let loss = torch.threads.train_step(model, mut params, mut opt, [1, 2, 3, 4], [2, 3, 4, 5], 1, .Some(1.0f32))?
+        assert loss > 0.0f32
+    }
+    // <<<
+}
+
+priv fn threads_2() needs { std.tasks.Tasks } fails { torch.ShapeError } {
+    // >>> torch/threads/README.md#2
+    let params = torch.Params.new()
+    let w = params.add("w", torch.Tensor.from_vec([2, 1], [0.5f32, -1.0f32])?)
+    let t = params.graph(.None)
+    let x = t.leaf(torch.Tensor.from_vec([1, 2], [3.0f32, 4.0f32])?)
+    let loss = t.sum(t.matmul(x, w)?)
+    provide { std.tasks.PoolTasks, torch.threads.Threaded } {
+        t.run()
+        assert t.value(loss).data == [-2.5f32]
+        assert torch.Tape.backward_params_with(move t, loss)? == [[3.0f32, 4.0f32]]
+    }
+    // <<<
+}

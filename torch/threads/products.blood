@@ -1,0 +1,51 @@
+/// Matrix products shared among the threads of `std.tasks.Tasks`.
+namespace torch.threads
+
+/// A product gets one thread for each of these multiplications, up to all there are: below 32 million it stays
+/// on the calling thread. With less work for each, small models trained slower on 12 threads than on one.
+/// Measured with `torch/examples/bench_threads.blood`.
+priv const THREAD_WORK: u64 = 16000000
+
+/// Shares out large matrix products and leaves small ones on the calling thread. Results have the same
+/// bits as with `torch.Products.Serial`, however many threads there are.
+pub layer Threaded: torch.Products needs { std.tasks.Tasks } {
+    fn add(p: torch.Product, a: [f32], b: [f32], mut c: [f32]) -> () { share(p, a, b, mut c, THREAD_WORK) }
+}
+
+/// `Product.add_to`, shared among threads that get at least `each` multiplications.
+priv fn share(p: torch.Product, a: [f32], b: [f32], mut c: [f32], each: u64) needs { std.tasks.Tasks } requires each > 0 {
+    let width = std.num.min(std.tasks.Tasks.width(), p.work() / each)
+    if width > 1 {
+        if p.count > 1 { return share_matrices(p, a, b, mut c, width) }
+        if p.is_packed() { return share_rows(p, a, b, mut c, width) }
+    }
+    p.add_to(a, b, mut c)
+}
+
+/// Whole matrices for each thread.
+priv fn share_matrices(p: torch.Product, a: [f32], b: [f32], mut c: [f32], width: u64) needs { std.tasks.Tasks } {
+    // Two parts per thread, so that a slow core holds the others up less.
+    let each = (p.count + 2 * width - 1) / (2 * width)
+    let (sa, sb, sc) = (p.m * p.k, p.k * p.n, p.m * p.n)
+    std.tasks.par_for_chunks_mut(mut c[0..p.count * sc], each * sc) { (i: u64, mut out: [f32]) -> () =>
+        let (first, count) = (i * each, out.len() / sc)
+        let part = torch.Product { count, ..p }
+        part.add_to(a[first * sa..(first + count) * sa], b[first * sb..(first + count) * sb], mut out)
+    }
+}
+
+/// Packs `b` once, a few columns per thread, and then adds a few rows of `c` per thread.
+priv fn share_rows(p: torch.Product, a: [f32], b: [f32], mut c: [f32], width: u64) needs { std.tasks.Tasks } {
+    let (tall, wide) = (torch.PRODUCT_ROWS, torch.PRODUCT_COLUMNS)
+    let rows = (p.m + 2 * width * tall - 1) / (2 * width * tall) * tall
+    let columns = (p.n + 2 * width * wide - 1) / (2 * width * wide) * wide
+    let packed = Vec.filled<f32>(p.packed_len(std.num.min(p.k, torch.PRODUCT_DEPTH)), 0.0f32)
+    let at: u64 = 0
+    while at < p.k {
+        let (from, depth) = (at, std.num.min(torch.PRODUCT_DEPTH, p.k - at))
+        std.tasks.par_for_chunks_mut(mut packed[0..p.packed_len(depth)], columns * depth) { (i: u64, mut out: [f32]) -> () => p.pack_columns(b, from, depth, i * columns, mut out) }
+        let ready = packed[0..p.packed_len(depth)]
+        std.tasks.par_for_chunks_mut(mut c[0..p.m * p.n], rows * p.n) { (i: u64, mut out: [f32]) -> () => p.add_rows(a, ready, from, depth, i * rows, mut out) }
+        at += depth
+    }
+}

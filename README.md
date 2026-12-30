@@ -24,6 +24,7 @@ Each package is a folder with its own `package.blood` and README. Take only the 
 | [`torch.io`](torch/io/README.md) | `.safetensors` checkpoints, reading PyTorch files | `.Fs` |
 | [`torch.text`](torch/text/README.md) | the GPT-2 style tokenizer | `.Fs` |
 | [`torch.hub`](torch/hub/README.md) | GPT-2 and Llama models from Hugging Face folders and llama.cpp `.gguf` files | `.Fs` |
+| [`torch.threads`](torch/threads/README.md) | training and generation on several CPU threads | `.Scheduler` |
 | [`torch.cuda`](torch/cuda/README.md) | training and generation on an NVIDIA GPU | C code (`allow_ffi`) |
 
 [`torch.examples`](torch/examples/README.md) and
@@ -32,6 +33,7 @@ Each package is a folder with its own `package.blood` and README. Take only the 
 ```text
 torch <- torch.optim <- torch.nn <- torch.models <- torch.hub -> torch.io -> torch
 torch <- torch.data                                 torch.cuda -> torch.models
+                                                    torch.threads -> torch.models
 torch.text (depends on nothing)
 ```
 
@@ -51,6 +53,7 @@ blood pkg add $REPO --branch main --path torch/data  --name torch.data --caps Sc
 blood pkg add $REPO --branch main --path torch/io    --name torch.io   --caps Fs
 blood pkg add $REPO --branch main --path torch/text  --name torch.text --caps Fs
 blood pkg add $REPO --branch main --path torch/hub   --name torch.hub  --caps Fs
+blood pkg add $REPO --branch main --path torch/threads --name torch.threads --caps Scheduler
 blood pkg add $REPO --branch main --path torch/cuda  --name torch.cuda --allow-ffi
 blood pkg lock
 ```

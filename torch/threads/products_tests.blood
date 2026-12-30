@@ -1,0 +1,67 @@
+namespace torch.threads
+
+/// Tasks that report `n` threads, whatever machine the test runs on.
+priv layer Wide(n: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { n }
+    ..
+}
+
+/// Whether `add` gives the bits of `Product.add_to`, starting from the same random `c`.
+priv fn same_bits(p: torch.Product, add: |torch.Product, [f32], [f32], mut [f32]| -> ()) -> bool {
+    let rng = std.rand.seeded(5)
+    let a = torch.Tensor.randn([p.count * p.m * p.k], 1.0f32, mut rng).data
+    let b = torch.Tensor.randn([p.count * p.k * p.n], 1.0f32, mut rng).data
+    let want = torch.Tensor.randn([p.count * p.m * p.n], 1.0f32, mut rng).data
+    let got = want.clone()
+    p.add_to(a, b, mut want)
+    add(p, a, b, mut got)
+    want == got
+}
+
+test "sharing rows gives the bits of one thread, for every layout and thread count" {
+    for (a_flipped, b_flipped) in [(false, false), (true, false), (false, true)] {
+        // Neither rows, columns nor depth are a multiple of a tile, and the depth needs two rounds.
+        let p = torch.Product { m: 13, k: 261, n: 35, a_flipped, b_flipped }
+        assert p.is_packed()
+        for width in [1u64, 2, 6] {
+            provide { std.tasks.PoolTasks } {
+                assert same_bits(p) { q, a, b, mut c => share_rows(q, a, b, mut c, width) }
+            }
+        }
+    }
+}
+
+test "sharing matrices gives the bits of one thread, for every layout and thread count" {
+    for (a_flipped, b_flipped) in [(false, false), (true, false), (false, true)] {
+        let p = torch.Product { m: 3, k: 4, n: 5, count: 7, a_flipped, b_flipped }
+        for width in [1u64, 2, 6] {
+            provide { std.tasks.PoolTasks } {
+                assert same_bits(p) { q, a, b, mut c => share_matrices(q, a, b, mut c, width) }
+            }
+        }
+    }
+}
+
+test "products of any shape give the bits of one thread, shared or not" {
+    let one_row = torch.Product { m: 1, k: 240, n: 200 }
+    let one_column = torch.Product { m: 240, k: 1, n: 200, a_flipped: true }
+    let small = torch.Product { m: 3, k: 4, n: 5 }
+    let large = torch.Product { m: 31, k: 33, n: 35 }
+    let batch = torch.Product { m: 3, k: 4, n: 5, count: 3 }
+    assert !one_row.is_packed() && !one_column.is_packed() && !small.is_packed() && large.is_packed()
+    for p in [one_row, one_column, small, large, batch] {
+        for each in [1u64, 1000000] {
+            provide { std.tasks.PoolTasks, Wide(6) } {
+                assert same_bits(p) { q, a, b, mut c => share(q, a, b, mut c, each) }
+            }
+        }
+    }
+}
+
+test "a product with a dimension of 0 leaves the result alone" {
+    for p in [torch.Product { m: 0, k: 3, n: 2 }, torch.Product { m: 3, k: 0, n: 2 }, torch.Product { m: 3, k: 2, n: 0 }, torch.Product { m: 3, k: 2, n: 2, count: 0 }] {
+        provide { std.tasks.PoolTasks, Wide(6) } {
+            assert same_bits(p) { q, a, b, mut c => share(q, a, b, mut c, 1) }
+        }
+    }
+}

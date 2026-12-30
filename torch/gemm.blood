@@ -119,6 +119,33 @@ priv fn add_row(lo: simd<f32, 8>, hi: simd<f32, 8>, mut c: [f32], at: u64) {
     std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(c, at + 8), hi), mut c, at + 8)
 }
 
+/// Adds the product of `mc` packed rows and `nc` packed columns, `kc` deep, to `c` from `at` on, where rows
+/// are `ldc` apart. `edge` is room for one tile.
+priv fn add_tiles(mc: u64, nc: u64, kc: u64, pa: [f32], pb: [f32], mut c: [f32], at: u64, ldc: u64, mut edge: [f32]) {
+    let jr: u64 = 0
+    while jr < nc {
+        let bp = pb[jr * kc..(jr + NR) * kc]
+        let ir: u64 = 0
+        while ir < mc {
+            let ap = pa[ir * kc..(ir + MR) * kc]
+            if ir + MR <= mc && jr + NR <= nc {
+                tile(kc, ap, bp, mut c, at + ir * ldc + jr, ldc)
+            } else {
+                // Part of the tile is outside `c`: compute it whole, keep what fits.
+                for e in 0..MR * NR { edge[e] = 0.0f32 }
+                tile(kc, ap, bp, mut edge, 0, NR)
+                let (rows, cols) = (std.num.min(MR, mc - ir), std.num.min(NR, nc - jr))
+                for i in 0..rows {
+                    let row = at + (ir + i) * ldc + jr
+                    for j in 0..cols { c[row + j] += edge[i * NR + j] }
+                }
+            }
+            ir += MR
+        }
+        jr += NR
+    }
+}
+
 /// The packed panels of `gemm_add`, kept between calls so that the matrices of a batch don't each
 /// allocate and zero their own. What a call leaves in them means nothing to the next one.
 priv struct GemmScratch { a: Vec<f32>, b: Vec<f32>, edge: Vec<f32> }
@@ -149,28 +176,7 @@ priv fn gemm_add(m: u64, n: u64, k: u64, a: [f32], sa: Strided, b: [f32], sb: St
             while ic < m {
                 let mc = std.num.min(MC, m - ic)
                 pack_a(a, sa, ic, mc, pc, kc, mut scratch.a)
-                let jr: u64 = 0
-                while jr < nc {
-                    let bp = scratch.b[jr / NR * NR * kc..(jr / NR + 1) * NR * kc]
-                    let ir: u64 = 0
-                    while ir < mc {
-                        let ap = scratch.a[ir / MR * MR * kc..(ir / MR + 1) * MR * kc]
-                        if ir + MR <= mc && jr + NR <= nc {
-                            tile(kc, ap, bp, mut c, (ic + ir) * n + jc + jr, n)
-                        } else {
-                            // Part of the tile is outside `c`: compute it whole, keep what fits.
-                            for e in 0..MR * NR { scratch.edge[e] = 0.0f32 }
-                            tile(kc, ap, bp, mut scratch.edge, 0, NR)
-                            let (rows, cols) = (std.num.min(MR, mc - ir), std.num.min(NR, nc - jr))
-                            for i in 0..rows {
-                                let at = (ic + ir + i) * n + jc + jr
-                                for j in 0..cols { c[at + j] += scratch.edge[i * NR + j] }
-                            }
-                        }
-                        ir += MR
-                    }
-                    jr += NR
-                }
+                add_tiles(mc, nc, kc, scratch.a, scratch.b, mut c, ic * n + jc, n, mut scratch.edge)
                 ic += MC
             }
             pc += KC

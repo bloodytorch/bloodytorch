@@ -13,5 +13,6 @@ Package {
         Dep { name: "torch.models", caps: [] }
         Dep { name: "torch.optim", caps: [] }
         Dep { name: "torch.text", caps: [.Fs] }
+        Dep { name: "torch.threads", caps: [.Scheduler] }
     ]
 }

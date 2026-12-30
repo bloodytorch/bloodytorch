@@ -1,0 +1,95 @@
+/// Times matrix products and training steps on one thread and on all that `BLOOD_THREADS` allows, in turn.
+///
+///     BLOOD_THREADS=6 blood run --release torch.examples.bench_threads.main -- products    # or train
+namespace torch.examples.bench_threads
+
+priv const VOCAB: u64 = 1000
+priv const BATCH: u64 = 8
+priv const CONTEXT: u64 = 64
+
+/// The fastest run of each way to compute the product `p`, in nanoseconds: one thread, then all.
+priv fn time_product(p: torch.Product) -> (u64, u64) needs { std.tasks.Tasks } {
+    let rng = std.rand.seeded(7)
+    let a = torch.Tensor.randn([p.count * p.m * p.k], 1.0f32, mut rng).data
+    let b = torch.Tensor.randn([p.count * p.k * p.n], 1.0f32, mut rng).data
+    let c = Vec.filled<f32>(p.count * p.m * p.n, 0.0f32)
+    let (serial, threaded): (u64, u64) = (1000000000000, 1000000000000)
+    let spent: u64 = 0
+    while spent < 200000000 {
+        let t0 = std.perf.now_ns()
+        p.add_to(a, b, mut c)
+        let t1 = std.perf.now_ns()
+        provide { torch.threads.Threaded } { torch.Products.add(p, a, b, mut c) }
+        let t2 = std.perf.now_ns()
+        serial = std.num.min(serial, t1 - t0)
+        threaded = std.num.min(threaded, t2 - t1)
+        spent += t2 - t0
+    }
+    c[0].black_box()
+    (serial, threaded)
+}
+
+priv fn time_products() needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let rows = BATCH * CONTEXT
+    let shapes = [
+        torch.Product { m: 48, k: 32, n: 64 }
+        torch.Product { m: 128, k: 32, n: 64, b_flipped: true }
+        torch.Product { m: 64, k: 32, n: 64, count: 4 }
+        torch.Product { m: rows, k: 32, n: 64, b_flipped: true }
+        torch.Product { m: rows, k: 64, n: 64, b_flipped: true }
+        torch.Product { m: 64, k: 64, n: 32, count: 16 }
+        torch.Product { m: rows, k: 64, n: 128, b_flipped: true }
+        torch.Product { m: rows, k: 64, n: 256, b_flipped: true }
+        torch.Product { m: 64, k: 64, n: 32, count: 64 }
+        torch.Product { m: 256, k: rows, n: 256, a_flipped: true }
+        torch.Product { m: rows, k: 256, n: VOCAB, b_flipped: true }
+        torch.Product { m: rows, k: 256, n: 1024, b_flipped: true }
+        torch.Product { m: rows, k: 512, n: 2048, b_flipped: true }
+    ]
+    for p in shapes {
+        let (serial, threaded) = time_product(p)
+        std.sys.Stdio.write_out("${p.count}x${p.m}x${p.k}x${p.n}: ${p.work() / 1000}k multiplications, ${serial / 1000} us alone, ${threaded / 1000} us shared, ${serial.to_f32() / threaded.to_f32()} times faster\n")?
+    }
+}
+
+/// The fastest of 8 training steps of each kind, taken in turn, after one of each to warm up.
+priv fn time_training(width: u64, layers: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, torch.ShapeError } {
+    let rng = std.rand.seeded(1)
+    let p = torch.Params.new()
+    let config = torch.models.TransformerConfig { width, heads: width / 32, layers, context: CONTEXT, dropout: 0.1f32 }
+    let body = torch.models.Decoder.new(mut p, "decoder", config, mut rng)
+    let m = torch.models.LanguageModel.new<torch.models.Decoder>(mut p, VOCAB, width, move body, mut rng)
+    let opt = torch.optim.Adam.new(p, torch.optim.AdamOptions { lr: 0.001f32 })
+    let ids = [i * i * 31 % VOCAB for i in 0..BATCH * CONTEXT]
+    let targets = [(i + 1) * (i + 1) * 31 % VOCAB for i in 0..BATCH * CONTEXT]
+    let best: Vec<u64> = [1000000000000, 1000000000000]
+    for i in 0u64..18 {
+        let started = std.perf.now_ns()
+        if i % 2 == 0 {
+            m.train_step(mut p, mut opt, ids, targets, BATCH, .Some(1.0f32))?
+        } else {
+            torch.threads.train_step(m, mut p, mut opt, ids, targets, BATCH, .Some(1.0f32))?
+        }
+        let took = std.perf.now_ns() - started
+        if i >= 2 { best[i % 2] = std.num.min(best[i % 2], took) }
+    }
+    std.sys.Stdio.write_out("train w$width-l$layers: ${best[0] / 1000} us alone, ${best[1] / 1000} us shared, ${best[0].to_f32() / best[1].to_f32()} times faster\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, torch.ShapeError } {
+    let args = std.os.args()
+    let part = if args.len() == 1 { args[0].clone() } else { "" }
+    if part != "products" && part != "train" {
+        std.sys.Stdio.eprintln("usage: bench_threads products|train")
+        return 2
+    }
+    provide { std.tasks.PoolTasks } {
+        std.sys.Stdio.write_out("${std.tasks.Tasks.width()} threads\n")?
+        if part == "products" { time_products()? } else {
+            time_training(64, 2)?
+            time_training(256, 4)?
+            time_training(512, 6)?
+        }
+    }
+    0
+}

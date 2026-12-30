@@ -1,0 +1,54 @@
+namespace torch.threads
+
+priv const VOCAB: u64 = 11
+
+priv fn small_model(experts: Option<torch.models.Experts>, mut p: torch.Params) -> torch.models.LanguageModel<torch.models.Decoder> {
+    let rng = std.rand.seeded(3)
+    let c = torch.models.TransformerConfig { width: 16, heads: 2, layers: 2, context: 6, dropout: 0.1f32, experts }
+    let body = torch.models.Decoder.new(mut p, "decoder", c, mut rng)
+    torch.models.LanguageModel.new<torch.models.Decoder>(mut p, VOCAB, 16, move body, mut rng)
+}
+
+/// The losses of three training steps and the parameters after them.
+priv fn after_training(experts: Option<torch.models.Experts>, threads: bool) -> (Vec<f32>, Vec<Vec<f32>>) needs { std.tasks.Tasks } fails { torch.ShapeError } {
+    let p = torch.Params.new()
+    let m = small_model(experts, mut p)
+    let opt = torch.optim.Adam.new(p, torch.optim.AdamOptions { lr: 0.01f32 })
+    let ids = [i * i % VOCAB for i in 0..12]
+    let targets = [(i + 1) * (i + 1) % VOCAB for i in 0..12]
+    let losses: Vec<f32> = []
+    for _step in 0u64..3 {
+        losses.push(if threads {
+            train_step(m, mut p, mut opt, ids, targets, 2, .Some(1.0f32))?
+        } else {
+            m.train_step(mut p, mut opt, ids, targets, 2, .Some(1.0f32))?
+        })
+    }
+    (losses, [p.value(i).data.clone() for i in 0..p.len()])
+}
+
+test "training steps give the bits of LanguageModel.train_step" {
+    provide { std.tasks.PoolTasks, Wide(2) } { assert after_training(.None, true)? == after_training(.None, false)? }
+}
+
+test "a mixture of experts trains as with LanguageModel.train_step, up to rounding" {
+    let experts = torch.models.Experts { count: 4, top_k: 1 }
+    provide { std.tasks.PoolTasks, Wide(2) } {
+        let (losses, params) = after_training(.Some(experts), true)?
+        let (want_losses, want_params) = after_training(.Some(experts), false)?
+        for i in 0..losses.len() { assert (losses[i] - want_losses[i]).abs() <= 0.0001f32 }
+        for i in 0..params.len() {
+            for j in 0..params[i].len() { assert (params[i][j] - want_params[i][j]).abs() <= 0.0001f32 }
+        }
+    }
+}
+
+test "generated text is that of LanguageModel.generate, also after it outgrows the context" {
+    let p = torch.Params.new()
+    let m = small_model(.None, mut p)
+    let (ids, want): (Vec<u64>, Vec<u64>) = ([1, 7, 3], [1, 7, 3])
+    let (rng, same_rng) = (std.rand.seeded(9), std.rand.seeded(9))
+    provide { std.tasks.PoolTasks, Wide(2) } { generate(m, p, mut ids, 8, 6, 1.0f32, mut rng)? }
+    m.generate(p, mut want, 8, 6, 1.0f32, mut same_rng)?
+    assert ids == want && ids.len() == 11
+}

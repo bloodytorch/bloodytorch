@@ -160,7 +160,7 @@ priv fn add_product_suffix(g: [f32], x: [f32], mut acc: [f32]) {
 }
 
 /// The value of `op`, whose output has `shape`.
-priv fn compute(op: Op, shape: [u64], params: Option<view Params>, values: [Tensor], mut turns: Vec<Turns>) -> Vec<f32> {
+priv fn compute(op: Op, shape: [u64], params: Option<view Params>, values: [Tensor], mut turns: Vec<Turns>) -> Vec<f32> needs { Products } {
     match op {
         .Leaf => []
         .Held(_) => []
@@ -183,9 +183,7 @@ priv fn compute(op: Op, shape: [u64], params: Option<view Params>, values: [Tens
                     if vb.transposed { stored_dot_add(d.m, d.k, d.n, va.data, vb, mut out) } else { stored_axpy_add(d.m, d.k, d.n, va.data, vb, mut out) }
                     return out
                 }
-                let (sa, sb, sc) = (d.m * d.k, d.k * d.n, d.m * d.n)
-                let scratch = gemm_scratch()
-                for i in 0..d.batches { matmul_add(d.m, d.k, d.n, va.data[i * sa..(i + 1) * sa], vb.data[i * sb..(i + 1) * sb], mut out[i * sc..(i + 1) * sc], mut scratch) }
+                Products.add(Product { m: d.m, k: d.k, n: d.n, count: d.batches }, va.data, vb.data, mut out)
             }
             out
         }
@@ -198,8 +196,7 @@ priv fn compute(op: Op, shape: [u64], params: Option<view Params>, values: [Tens
                 if vb.transposed { stored_axpy_add(m, k, vb.shape[0], va.data, vb, mut out) } else { stored_dot_add(m, k, vb.shape[0], va.data, vb, mut out) }
                 return out
             }
-            // `matmul_grad_left` is exactly `out += a * transpose(b)`.
-            matmul_grad_left(m, vb.shape[0], k, va.data, vb.data, mut out, mut gemm_scratch())
+            Products.add(Product { m, k, n: vb.shape[0], b_flipped: true }, va.data, vb.data, mut out)
             out
         }
         .Transpose { a, d0, d1 } => swap_dims(node(params, values, a).shape, node(params, values, a).data, d0, d1)
@@ -386,7 +383,7 @@ priv fn adds_whole(op: Op) -> bool {
 }
 
 /// `backward_node` for a gradient that nothing needs afterwards, so an input can take it over.
-priv fn backward_last_use(op: Op, id: u64, move g: Vec<f32>, params: Option<view Params>, values: [Tensor], mut grads: [Vec<f32>], mut turns: Vec<Turns>) {
+priv fn backward_last_use(op: Op, id: u64, move g: Vec<f32>, params: Option<view Params>, values: [Tensor], mut grads: [Vec<f32>], mut turns: Vec<Turns>) needs { Products } {
     match op {
         .Reshape(a) => move_grad(mut grads[a], move g)
         .Add { a, b } => {
@@ -400,7 +397,7 @@ priv fn backward_last_use(op: Op, id: u64, move g: Vec<f32>, params: Option<view
 
 /// Adds to the gradients of node `id`'s inputs, given `g`, the gradient of its output. A gradient that
 /// is still empty counts as zeros.
-priv fn backward_node(op: Op, id: u64, g: [f32], params: Option<view Params>, values: [Tensor], mut grads: [Vec<f32>], mut turns: Vec<Turns>) {
+priv fn backward_node(op: Op, id: u64, g: [f32], params: Option<view Params>, values: [Tensor], mut grads: [Vec<f32>], mut turns: Vec<Turns>) needs { Products } {
     if !adds_whole(op) {
         for (input, _how) in op.inputs() { fill_if_empty(mut grads[input], node(params, values, input).data.len()) }
     }
@@ -428,22 +425,18 @@ priv fn backward_node(op: Op, id: u64, g: [f32], params: Option<view Params>, va
         .Matmul { a, b } => {
             let (va, vb) = (node(params, values, a), node(params, values, b))
             if mat_dims(va.shape, vb.shape) is .Some(d) {
-                let (sa, sb, sc) = (d.m * d.k, d.k * d.n, d.m * d.n)
-                let scratch = gemm_scratch()
-                for i in 0..d.batches {
-                    let gi = g[i * sc..(i + 1) * sc]
-                    matmul_grad_left(d.m, d.k, d.n, gi, vb.data[i * sb..(i + 1) * sb], mut grads[a][i * sa..(i + 1) * sa], mut scratch)
-                    matmul_grad_right(d.m, d.k, d.n, va.data[i * sa..(i + 1) * sa], gi, mut grads[b][i * sb..(i + 1) * sb], mut scratch)
-                }
+                // `da += g * transpose(b)` and `db += transpose(a) * g`.
+                Products.add(Product { m: d.m, k: d.n, n: d.k, count: d.batches, b_flipped: true }, g, vb.data, mut grads[a])
+                Products.add(Product { m: d.k, k: d.m, n: d.n, count: d.batches, a_flipped: true }, va.data, g, mut grads[b])
             }
         }
         .MatmulT { a, b } => {
             let (va, vb) = (node(params, values, a), node(params, values, b))
             let k = vb.shape[1]
             let m = va.data.len() / k
-            let scratch = gemm_scratch()
-            matmul_add(m, vb.shape[0], k, g, vb.data, mut grads[a], mut scratch)
-            matmul_grad_right(m, vb.shape[0], k, g, va.data, mut grads[b], mut scratch)
+            // `da += g * b` and `db += transpose(g) * a`.
+            Products.add(Product { m, k: vb.shape[0], n: k }, g, vb.data, mut grads[a])
+            Products.add(Product { m: vb.shape[0], k: m, n: k, a_flipped: true }, g, va.data, mut grads[b])
         }
         .Transpose { a, d0, d1 } => {
             let back = swap_dims(node(params, values, id).shape, g, d0, d1)

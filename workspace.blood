@@ -9,6 +9,7 @@ Workspace {
         "torch/io"
         "torch/text"
         "torch/hub"
+        "torch/threads"
         "torch/cuda"
         "torch/examples"
         "torch/cuda/examples"

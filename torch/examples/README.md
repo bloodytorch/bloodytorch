@@ -9,6 +9,7 @@ takes longer to build and runs faster.
 | `reverse` | trains an encoder-decoder Transformer to reverse strings |
 | `generate` | continues a text with a GPT-2 or Llama model from a Hugging Face folder |
 | `quality` | measures memory, speed and perplexity of a model whose weights are stored as another type |
+| `bench_threads` | times matrix products and training steps on one thread and on several |
 | `bench` | times matrix products, single operations, training steps and a very small model; `bench/pytorch_bench.py` times the same in PyTorch |
 
 ```sh

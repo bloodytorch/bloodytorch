@@ -468,3 +468,25 @@ each token recomputes all 24 positions. 25 runs per build in random order, pinne
 
 With 2 layers, this skips nearly half of the feed-forward work; with more layers it skips less. It also helps the first
 call on a prompt. It changes nothing for a cached call with one new token.
+
+## Several threads
+
+`torch.threads.train_step` against `LanguageModel.train_step`, in turn in the same program
+(`torch/examples/bench_threads.blood`), not pinned. The fastest of 8 steps, in milliseconds:
+
+| Threads | Width 64, alone | shared | Width 256, alone | shared | Width 512, alone | shared |
+|---:|---:|---:|---:|---:|---:|---:|
+| 2 | 21.7 | 21.3 | 209 | 151 | 1,114 | 688 |
+| 4 | 23.1 | 22.7 | 211 | 130 | 1,070 | 511 |
+| 6 | 23.0 | 21.6 | 201 | 133 | 1,088 | 578 |
+| 12 | 24.2 | 26.2 | 199 | 163 | 1,113 | 555 |
+
+4 threads, as many as this laptop has fast cores, make a step 1.6 times faster at width 256 and 2.1 at 512. At width
+64 threads don't help, and 12 can make it 8% slower. 12 is what Blood uses here unless `BLOOD_THREADS` says otherwise.
+PyTorch gained more from 6 threads in the older [training steps](#training-steps): 3.2 and 3.0 times. Here only matrix
+products are shared.
+
+Single products with 4 threads were 1.7 to 2.8 times faster from 2 to 8 million multiplications and 2.6 to 3.3
+times from 30 million on; below 1 million they were slower. Whole steps need more: sharing everything from 2 million
+on made steps at width 64 13 to 25% slower with 12 threads, and from 8 million on, as in the table, still 8%. So each
+thread now gets at least 16 million, and products below 32 million stay on one thread.

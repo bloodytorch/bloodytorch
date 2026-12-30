@@ -1,0 +1,77 @@
+/// The service that multiplies matrices for the CPU executor, so that a program can bring its own.
+///
+/// `Tape.backward` and ordinary tapes use `Products.Serial`. `Tape.run` and `Tape.backward_params_with`
+/// use the caller's, such as the one in `torch.threads`.
+namespace torch
+
+/// The sizes of `count` products `c += a * b`, whose matrices lie end to end: `a` is `m x k`, `b` is
+/// `k x n` and `c` is `m x n`, all row by row. A flipped input holds its transpose instead. At most
+/// one of them is flipped.
+@derive(Copy)
+pub struct Product { pub m: u64, pub k: u64, pub n: u64, pub count: u64 = 1, pub a_flipped: bool = false, pub b_flipped: bool = false }
+
+/// The number of multiplications.
+pub fn Product.work(p: Product) -> u64 { p.count * p.m * p.k * p.n }
+
+pub service Products {
+    /// Adds the products `p` of `a` and `b` to `c`. Every implementation must give the same bits as
+    /// `Product.add_to`, so that a model's results don't depend on how it runs.
+    fn add(p: Product, a: [f32], b: [f32], mut c: [f32]) -> ();
+}
+
+/// One product after another, on the calling thread.
+pub layer Products.Serial: Products {
+    fn add(p: Product, a: [f32], b: [f32], mut c: [f32]) -> () { p.add_to(a, b, mut c) }
+}
+
+/// `c += a * b` for each of the products, on the calling thread.
+pub fn Product.add_to(p: Product, a: [f32], b: [f32], mut c: [f32]) requires !(p.a_flipped && p.b_flipped) && a.len() >= p.count * p.m * p.k && b.len() >= p.count * p.k * p.n && c.len() >= p.count * p.m * p.n {
+    let scratch = gemm_scratch()
+    let (sa, sb, sc) = (p.m * p.k, p.k * p.n, p.m * p.n)
+    for i in 0..p.count {
+        let (ai, bi) = (a[i * sa..(i + 1) * sa], b[i * sb..(i + 1) * sb])
+        if p.a_flipped {
+            matmul_grad_right(p.k, p.m, p.n, ai, bi, mut c[i * sc..(i + 1) * sc], mut scratch)
+        } else if p.b_flipped {
+            matmul_grad_left(p.m, p.n, p.k, ai, bi, mut c[i * sc..(i + 1) * sc], mut scratch)
+        } else {
+            matmul_add(p.m, p.k, p.n, ai, bi, mut c[i * sc..(i + 1) * sc], mut scratch)
+        }
+    }
+}
+
+/// Rows of `c` that `add_rows` computes together: share out rows in multiples of this.
+pub const PRODUCT_ROWS: u64 = MR
+/// Columns that `pack_columns` packs together: share out columns in multiples of this.
+pub const PRODUCT_COLUMNS: u64 = NR
+/// How much of the shared dimension `k` one round of `pack_columns` and `add_rows` covers.
+pub const PRODUCT_DEPTH: u64 = KC
+
+/// Whether `add_to` packs the matrices. Only then do `pack_columns` and `add_rows` give the same bits.
+pub fn Product.is_packed(p: Product) -> bool {
+    if p.a_flipped { return !is_small(p.k, p.m, p.n) }
+    if p.b_flipped { return !is_small(p.m, p.n, p.k) }
+    !is_small(p.m, p.k, p.n)
+}
+
+/// The floats that `pack_columns` writes for all columns of one round of depth `depth`.
+pub fn Product.packed_len(p: Product, depth: u64) -> u64 { (p.n + NR - 1) / NR * NR * depth }
+
+/// Packs columns of `b` from `first` on, as many as fill `out`, for the round that covers
+/// `from..from + depth` of `k`. With `add_rows`, this is `add_to` in parts that threads can share. For one
+/// product, not a batch.
+pub fn Product.pack_columns(p: Product, b: [f32], from: u64, depth: u64, first: u64, mut out: [f32]) requires p.count == 1 && depth > 0 && first % NR == 0 && first < p.n && from + depth <= p.k {
+    let strides = if p.b_flipped { Strided { rows: 1, cols: p.k } } else { Strided { rows: p.n, cols: 1 } }
+    pack_b(b, strides, from, depth, first, std.num.min(out.len() / depth, p.n - first), mut out)
+}
+
+/// Adds one round of the product to the rows of `c` from `first` on, as many as `rows` holds. `packed` has
+/// every column. Rounds must run in order of `from`.
+pub fn Product.add_rows(p: Product, a: [f32], packed: [f32], from: u64, depth: u64, first: u64, mut rows: [f32]) requires p.count == 1 && p.n > 0 && packed.len() >= p.packed_len(depth) {
+    let strides = if p.a_flipped { Strided { rows: 1, cols: p.m } } else { Strided { rows: p.k, cols: 1 } }
+    let m = rows.len() / p.n
+    let pa = Vec.filled<f32>((m + MR - 1) / MR * MR * depth, 0.0f32)
+    pack_a(a, strides, first, m, from, depth, mut pa)
+    let edge = Vec.filled<f32>(MR * NR, 0.0f32)
+    add_tiles(m, p.n, depth, pa, packed, mut rows, 0, p.n, mut edge)
+}

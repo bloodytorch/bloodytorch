@@ -39,7 +39,8 @@ frees each value and gradient after its last use. Read the loss from the tape fi
 - `params.tape()` computes each value as you record it, for predictions and tests.
 - `params.training_tape(seed)` does the same with dropout on; a seed always drops the same elements.
 - `params.graph(seed)` is lazy: it checks and records shapes only, for another executor such as
-  `torch.cuda` to run. `Tape.ops` gives it the recorded `Op`s.
+  `torch.cuda` to run. `Tape.ops` gives it the recorded `Op`s. `Tape.run` computes it on the CPU with the
+  caller's `Products`, the service that multiplies matrices, as `torch.threads` does.
 
 ## Shapes
 
@@ -110,6 +111,7 @@ in). Its `forward` takes `mut t: torch.Tape`. A layer that keeps state between c
 - `kernels.blood`: the SIMD loops, and which matrix products go to `gemm.blood`
 - `lanes.blood`: `exp`, `tanh`, `erfc` and sums 8 at a time, which activations, softmax, the loss
   and elementwise operations use
+- `products.blood`: `Products`, the service that multiplies matrices, and its one-thread layer
 - `gemm.blood`: the packed, cache-blocked matrix product used for all but small products
 - `dtype.blood`: `Dtype`, and encoding and decoding each type
 - `storage.blood`: which operations read which parameters, and `Params.store_as`

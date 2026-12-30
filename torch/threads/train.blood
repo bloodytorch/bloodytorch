@@ -1,0 +1,31 @@
+/// `LanguageModel.train_step` and `generate` on several threads.
+namespace torch.threads
+
+/// `LanguageModel.train_step`, with the same result to the last bit unless the model has experts: see this
+/// package's README.
+pub fn train_step<M: torch.nn.SequenceModel>(m: torch.models.LanguageModel<M>, mut p: torch.Params, mut opt: torch.optim.Adam, ids: [u64], targets: [u64], batch: u64, max_norm: Option<f32>) -> f32 needs { std.tasks.Tasks } fails { torch.ShapeError } {
+    let t = p.graph(.Some(opt.steps()))
+    let loss = m.loss(mut t, ids, targets, batch)?
+    provide { Threaded } {
+        t.run()
+        let value = t.value(loss).data[0]
+        let grads = torch.Tape.backward_params_with(move t, loss)?
+        torch.optim.clip_if_asked(mut grads, max_norm)
+        opt.step(mut p, grads)
+        value
+    }
+}
+
+/// `LanguageModel.generate` with the same tokens. Threads help with long prompts, and with texts that have
+/// outgrown `context`; a cached call for one new token has no product large enough to share.
+pub fn generate<M: torch.nn.SequenceModel>(m: torch.models.LanguageModel<M>, p: torch.Params, mut ids: Vec<u64>, count: u64, context: u64, temperature: f32, mut rng: std.rand.Rng) needs { std.tasks.Tasks } fails { torch.ShapeError } {
+    let cache = torch.Cache.new()
+    for _i in 0..count {
+        let input = torch.models.next_input(ids, mut cache, context).to_vec()
+        let t = p.graph(.None)
+        let out = m.next_logits(mut t, input, mut cache)?
+        provide { Threaded } { t.run() }
+        cache.commit(t, input.len())
+        ids.push(torch.models.sample(t.value(out).data, temperature, mut rng))
+    }
+}

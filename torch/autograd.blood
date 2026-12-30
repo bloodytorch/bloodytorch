@@ -187,7 +187,7 @@ priv fn Tape.append(mut t: Tape, move value: Tensor, move op: Op) -> Var {
 priv fn Tape.record(mut t: Tape, move shape: Vec<u64>, move op: Op) -> Var {
     let readable = decode_inputs(mut t, move op)
     let turns = std.mem.take(mut t.turns)
-    let data = if t.lazy { [] } else { compute(readable, shape, t.params, t.values, mut turns) }
+    let data = if t.lazy { [] } else { provide { Products.Serial } { compute(readable, shape, t.params, t.values, mut turns) } }
     t.turns = move turns
     t.append(Tensor { shape, data }, move readable)
 }
@@ -555,23 +555,51 @@ pub fn Tape.scatter(mut t: Tape, a: Var, ids: [u64], rows: u64) -> Var fails { S
 
 /// Computes the gradient of the one-element `loss` for every node it depends on, replacing any
 /// earlier gradients. Not for lazy tapes, nor for parameters stored as anything but `F32`.
-pub fn Tape.backward(mut t: Tape, loss: Var) fails { ShapeError } { t.propagate(loss, true)? }
+pub fn Tape.backward(mut t: Tape, loss: Var) fails { ShapeError } { provide { Products.Serial } { t.propagate(loss, true)? } }
 
 /// The gradient of the one-element `loss` for every parameter, like `backward` and then
 /// `into_param_grads`, but faster and in less memory: it frees each value and gradient after its last
 /// use. Read what you need from the tape first, such as the loss.
 pub fn Tape.backward_params(move t: Tape, loss: Var) -> Vec<Vec<f32>> fails { ShapeError } {
+    provide { Products.Serial } { Tape.backward_params_with(move t, loss)? }
+}
+
+/// `backward_params` with the caller's matrix products.
+pub fn Tape.backward_params_with(move t: Tape, loss: Var) -> Vec<Vec<f32>> needs { Products } fails { ShapeError } {
     t.propagate(loss, false)?
     Tape.into_param_grads(move t)
 }
 
+/// Computes every value of a lazy tape with the caller's matrix products. It is an ordinary tape from
+/// then on: read values with `value`, and record more operations or call `backward`.
+pub fn Tape.run(mut t: Tape) needs { Products } {
+    let turns = std.mem.take(mut t.turns)
+    for i in 0..t.ops.len() {
+        // Leaves and what a cache holds have their values already.
+        if t.ops[i] is .Leaf || t.ops[i] is .Held(_) { continue }
+        let data = compute(t.ops[i], t.values[i].shape, t.params, t.values, mut turns)
+        t.values[i].data = move data
+    }
+    t.turns = move turns
+    t.lazy = false
+}
+
+priv fn any_nonzero(xs: [f32]) -> bool {
+    for x in xs {
+        if x != 0.0f32 { return true }
+    }
+    false
+}
+
 /// `backward`. Unless `keep`, only the parameters' gradients are left, and no value up to `loss`.
-priv fn Tape.propagate(mut t: Tape, loss: Var, keep: bool) fails { ShapeError } {
+priv fn Tape.propagate(mut t: Tape, loss: Var, keep: bool) needs { Products } fails { ShapeError } {
     if t.lazy || t.value(loss).data.len() != 1 { fail t.invalid("backward", loss) }
     if t.params is .Some(p) {
         if p.first_stored() is .Some(i) { fail ShapeError.Stored { op: "backward through ${p.name(i)}", dtype: p.value(i).dtype } }
     }
-    let reached = t.reached(loss, [true for _g in t.gates])
+    // A NaN isn't 0, so it opens the gate.
+    let open = [any_nonzero(t.value(g.share).data) for g in t.gates]
+    let reached = t.reached(loss, open)
     let turns = std.mem.take(mut t.turns)
     // Empty until something is added to it, which often can be moved there as a whole.
     let grads: Vec<Vec<f32>> = [[] for _id in 0..reached.len()]
