@@ -69,9 +69,13 @@ assert t.value(totals).data == [36.0f32, 66.0f32]
 ignored, the mean is NaN. A `reduction` of `.None`, or a `weight`, records operations per row or per
 different weight, so it is slower.
 
-NaN is never hidden: activations pass it on, and `softmax` over a row that holds NaN, or nothing but
-minus infinity, gives NaN, as PyTorch does. Attention in `torch.models` gives zeros to a query whose
-keys are all padding.
+NaN isn't hidden. A NaN means something broke, so it should reach the loss, not turn into a normal
+number on the way. Tested for relu, leaky relu, GELU (exact and tanh), SiLU, Mish, softplus, tanh,
+sigmoid, softmax and the cross-entropy loss: they give NaN where PyTorch 2.6 does, on the CPU and on
+the GPU. That covers these operations, not everything.
+
+`softmax` over a row of nothing but minus infinity gives NaN, as in PyTorch. Attention in
+`torch.models` gives zeros to a query whose keys are all padding.
 
 ## Storage types
 

@@ -34,8 +34,8 @@ Speed costs marked *measured* come from this machine, on one core. The others ar
 - *Change:* store `[out, in]` and multiply with `Tape.matmul_transposed`.
 - *Breaks:* every saved model; `torch.hub`'s GPT-2, Llama and GGUF loading; which layout quantized weights use; the output-layer rule in `storage_types`; code that reads weights by position.
 - *Risk:* a square weight has the same name and shape in both layouts, so an old file would load wrongly without an error. See D20.
-- *Speed, measured:* forward and backward together take 0.83 to 1.19 times as long as today, depending on shape. Layers that widen get slower and layers that narrow get faster. The worst is 512x64x1000, at 1.19. Forward alone takes 1.00 to 1.08 times as long.
-- *Speed for one row, as in cached generation, measured:* 1.7 to 2.5 times slower on layers of 262,144 weights or more. Sending one-row products to the unpacked loops fixes this: they then run 3.6 to 7 times faster than today. I'd include that fix.
+- *Speed, measured:* forward and backward together take 0.83 to 1.19 times as long as before the change, depending on shape. Layers that widen get slower and layers that narrow get faster. The worst is 512x64x1000, at 1.19. Forward alone takes 1.00 to 1.08 times as long.
+- *Speed for one row, as in cached generation, measured:* 1.7 to 2.5 times slower on layers of 262,144 weights or more. Sending one-row products to the unpacked loops fixes this: they then run 3.6 to 7 times faster than before the change. I'd include that fix.
 - *Done,* with the one-row fix. All 14 x 50,257 logits of distilgpt2 match PyTorch 2.6 within 0.0001, on values up to 105.
 
 **D2. `Linear` initialization.** Here the weight is normal with standard deviation `1/sqrt(in)`, and the bias is 0. In PyTorch both are uniform within `±1/sqrt(in)`, so the weight's standard deviation is 1.7 times smaller.

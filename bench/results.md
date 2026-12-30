@@ -5,6 +5,60 @@ products and the same model. Each figure is a median. Matrix products run at lea
 as many more as fit in one second; training steps run 10 times. Two warm-up runs come first and
 aren't counted. GFLOPS is `2 m n k batch / time`.
 
+## Training steps, 30 December 2026
+
+The current figures. The sections after "Machine and builds" are older, and each describes the
+version it names.
+
+- bloodytorch 0.1.0, the version of 30 December 2026, built with Blood 0.0.25 and `--release`. Only
+  `torch.data`, tests and docs have changed since, and the benchmark doesn't use `torch.data`.
+- PyTorch 2.6.0+cu124, plain (no `torch.compile`).
+- One laptop: a 13th Gen Intel Core i5-13420H, under WSL2 on Windows. One thread for both, pinned to CPU 4.
+- Whole training steps of the small GPT-style models described under [Training steps](#training-steps):
+  forward, backward, clipping and Adam. Each round times 10 steps after 2 uncounted ones.
+- 5 rounds. In each, bloodytorch ran, then an earlier build of the same day (not listed), then PyTorch.
+
+Milliseconds per step. The minimum is the fastest step of all rounds, and the median is the median of
+the rounds' medians. "Slower" is bloodytorch's time divided by PyTorch's. "Varied" is how far the
+rounds' minimums lie apart.
+
+| Model | bloodytorch min | PyTorch min | Slower | bloodytorch median | PyTorch median | Slower | bloodytorch varied | PyTorch varied |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| width 64, 2 layers | 17.3 | 15.7 | 1.10 | 19.7 | 19.9 | 0.99 | 9% | 23% |
+| width 256, 4 layers | 290 | 169 | 1.72 | 329 | 185 | 1.78 | 8% | 11% |
+| width 512, 6 layers | 1,221 | 822 | 1.49 | 1,408 | 897 | 1.57 | 15% | 7% |
+
+Every round, in milliseconds. "Spread" is the 10th-to-90th percentile range as a share of the median.
+
+| Model | Round | bloodytorch min | median | spread | PyTorch min | median | spread |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| width 64, 2 layers | 1 | 17.5 | 20.7 | 78% | 17.9 | 21.3 | 54% |
+| width 64, 2 layers | 2 | 17.6 | 19.3 | 42% | 19.4 | 20.7 | 12% |
+| width 64, 2 layers | 3 | 18.7 | 19.0 | 16% | 16.7 | 17.7 | 13% |
+| width 64, 2 layers | 4 | 18.9 | 19.7 | 45% | 15.7 | 18.1 | 49% |
+| width 64, 2 layers | 5 | 17.3 | 29.1 | 66% | 16.7 | 19.9 | 32% |
+| width 256, 4 layers | 1 | 295 | 354 | 26% | 179 | 205 | 17% |
+| width 256, 4 layers | 2 | 314 | 363 | 18% | 188 | 198 | 6% |
+| width 256, 4 layers | 3 | 313 | 329 | 9% | 174 | 185 | 13% |
+| width 256, 4 layers | 4 | 299 | 311 | 14% | 171 | 176 | 8% |
+| width 256, 4 layers | 5 | 290 | 324 | 14% | 169 | 177 | 11% |
+| width 512, 6 layers | 1 | 1,309 | 1,580 | 28% | 877 | 968 | 15% |
+| width 512, 6 layers | 2 | 1,400 | 1,650 | 25% | 853 | 923 | 14% |
+| width 512, 6 layers | 3 | 1,229 | 1,408 | 33% | 850 | 886 | 10% |
+| width 512, 6 layers | 4 | 1,257 | 1,364 | 13% | 822 | 867 | 8% |
+| width 512, 6 layers | 5 | 1,221 | 1,361 | 14% | 855 | 897 | 13% |
+
+To repeat it, run this from a folder outside the repository, so that `import torch` finds PyTorch.
+`REPO` is your copy of the repository, and `python` must be one that has PyTorch 2.6:
+
+```sh
+REPO=/path/to/bloodytorch
+(cd $REPO && blood build --release torch.examples.bench.main -o /tmp/bench_bloodytorch)
+python3 $REPO/bench/compare.py --rounds 5 --cpu 4 -- \
+    bloodytorch=/tmp/bench_bloodytorch \
+    "pytorch=python $REPO/bench/pytorch_bench.py --threads 1" -- train
+```
+
 ## Machine and builds
 
 - 13th Gen Intel Core i5-13420H: 4 performance and 4 efficiency cores, 12 threads. AVX2, FMA
@@ -55,7 +109,9 @@ Microseconds, and GFLOPS for the blocked kernel and PyTorch. Pinned to one core.
 | w512 scores 128x64x32x64 | 2123 | 1248 | 1.70 | 26.8 | 83.2 |
 | w512 mix 128x64x64x32 | 2282 | 1510 | 1.51 | 22.2 | 73.6 |
 
-On one thread the blocked kernel reaches 80 to 90% of PyTorch on large products. It is weakest on
+On one thread the blocked kernel reaches 75 to 90% of PyTorch on large products, with both matrices
+in the plain layout. `Linear` multiplies by a transposed weight, which is slower: see
+[below](#the-work-around-the-matrix-products). The kernel is weakest on
 the small batched products of attention (`scores`, `mix`), at about a third of PyTorch.
 
 ## PyTorch with more threads
@@ -212,13 +268,13 @@ through the sum of the output on 512 rows. Milliseconds for training steps, as i
 
 - At their fastest runs, GELU is 8.5 times faster, softmax 2.9, add-row 2.0 and cross-entropy 11.
   Cross-entropy is now as fast as PyTorch's.
-- A training step is 1.4 to 2.4 times faster. PyTorch on one thread now takes 1.3 to 1.8 times
+- A training step is 1.4 to 2.4 times faster. In this version, PyTorch on one thread took 1.3 to 1.8 times
   less, down from 2.3 to 3.1 for the old build in the same rounds. Rounds varied by 10 to 43%,
   so treat these figures as rough.
 - The losses change in the last digits only: 0.7065133 against 0.7065135 at w256.
   `char_lm transformer --steps 100` prints the same text, with losses that agree to 7 digits.
-- Still behind PyTorch here: GELU (2.8 times), softmax (4.1) and add-row (5.1). These cases still
-  include a scalar `sum` backward and fresh, zeroed outputs; neither is measured apart yet.
+- Behind PyTorch in this version: GELU (2.8 times), softmax (4.1) and add-row (5.1). The next section
+  changed all three. These cases include a scalar `sum` backward and fresh, zeroed outputs; neither is measured apart yet.
 
 ## The work around the matrix products
 
@@ -267,7 +323,7 @@ The profile, made the same way as the one above, in milliseconds per step (the m
 | Adam | 15.0 | 13.0 | 74.0 | 52.4 |
 | Everything else | 12.5 | 12.3 | 33.2 | 32.5 |
 
-- At the minimum, PyTorch on one thread now takes 1.1 to 1.7 times less per step, against 1.5
+- At the minimum, PyTorch on one thread took 1.1 to 1.7 times less per step in this version, against 1.5
   to 2.0 times less for the build before.
 - `Linear` layers use `MatmulT`, which multiplies by a transposed weight, and that is now 55 to
   67% of a step. It ran at about 55 GFLOPS before this round, against 74 and 88 for the plain
