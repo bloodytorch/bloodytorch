@@ -34,6 +34,7 @@ pub fn Op.inputs(op: Op) -> Vec<(u64, u8)> {
         .Activate { a, .. } => [(a, other)]
         .Softmax(a) => [(a, other)]
         .CausalMask(a) => [(a, other)]
+        .CausalWeights { q, k, .. } => [(q, other), (k, other)]
         .Mask { a, .. } => [(a, other)]
         .TopK { a, .. } => [(a, other)]
         .LayerNorm { a, gain, bias, .. } => [(a, other), (gain, other), (bias, other)]
@@ -68,6 +69,7 @@ priv fn Op.rewired(op: Op, from: u64, to: u64) -> Op {
         .Activate { a, kind } => .Activate { a: moved(a, from, to), kind }
         .Softmax(a) => .Softmax { a: moved(a, from, to) }
         .CausalMask(a) => .CausalMask { a: moved(a, from, to) }
+        .CausalWeights { q, k, by } => .CausalWeights { q: moved(q, from, to), k: moved(k, from, to), by }
         .Mask { a, keep } => .Mask { a: moved(a, from, to), keep: keep.clone() }
         .TopK { a, k } => .TopK { a: moved(a, from, to), k }
         .LayerNorm { a, gain, bias, eps } => .LayerNorm { a: moved(a, from, to), gain: moved(gain, from, to), bias: moved(bias, from, to), eps }

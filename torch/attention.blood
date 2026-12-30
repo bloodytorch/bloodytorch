@@ -1,0 +1,123 @@
+/// The attention weights of causal queries, computed only for the keys that each query sees.
+namespace torch
+
+/// Queries taken together. They share one matrix product, over the keys that the last of them sees, so
+/// more of them waste more products on hidden keys, and fewer pack the keys more often.
+priv const QUERY_BLOCK: u64 = 24
+
+/// The sizes of a `CausalWeights` node: `heads` matrices, over all batches, of `queries` rows and `keys`
+/// columns, from vectors of `width`. Each head of keys serves `times` heads of queries.
+@derive(Copy)
+priv struct WeightSizes { heads: u64, queries: u64, keys: u64, width: u64, times: u64 }
+
+priv fn weight_sizes(q: [u64], k: [u64]) -> WeightSizes { WeightSizes { heads: q[0] * q[1], queries: q[2], keys: k[2], width: q[3], times: if k[1] == 0 { 1 } else { q[1] / k[1] } } }
+
+/// Whether a head is multiplied without `gemm_add`, 8 keys at a time from columns that lie side by side.
+/// Not for one query, as in generating a token at a time: it reads each key once, wherever that is.
+priv fn by_columns(z: WeightSizes) -> bool { z.queries > 1 && is_small(z.queries, z.width, z.keys) }
+
+/// The length of a row in `flipped`: `keys`, rounded up to whole lanes.
+priv fn flipped_row(z: WeightSizes) -> u64 { (z.keys + LANES - 1) / LANES * LANES }
+
+/// Writes the transpose of one head of keys to `out`, padded with zeros.
+priv fn flip_keys(z: WeightSizes, k: [f32], mut out: [f32]) {
+    let row = flipped_row(z)
+    for j in 0..z.keys {
+        for p in 0..z.width { out[p * row + j] = k[j * z.width + p] }
+    }
+}
+
+/// `out[j] = by * dot(q, key j)` for the first `out.len()` keys of `flipped`.
+priv fn scores_by_columns(row: u64, by: f32, q: [f32], flipped: [f32], mut out: [f32]) {
+    let k = splat8(by)
+    let j: u64 = 0
+    while j < out.len() {
+        let sum = splat8(0.0f32)
+        for p in 0..q.len() { sum = std.simd.f32x8.fma(splat8(q[p]), std.simd.f32x8.load_slice(flipped, p * row + j), sum) }
+        store_partial(sum * k, mut out, j)
+        j += LANES
+    }
+}
+
+/// `softmax(causal_mask(by * q * transpose(k)))` for each head.
+priv fn causal_weights(z: WeightSizes, by: f32, q: [f32], k: [f32]) -> Vec<f32> {
+    let out = Vec.filled<f32>(z.heads * z.queries * z.keys, 0.0f32)
+    if by_columns(z) {
+        let row = flipped_row(z)
+        let flipped = Vec.filled<f32>(row * z.width, 0.0f32)
+        for h in 0..z.heads {
+            if h % z.times == 0 { flip_keys(z, k[h / z.times * z.keys * z.width..(h / z.times + 1) * z.keys * z.width], mut flipped) }
+            for r in 0..z.queries {
+                let (from, at) = ((h * z.queries + r) * z.width, (h * z.queries + r) * z.keys)
+                let kept = causal_keeps(r, z.queries, z.keys)
+                scores_by_columns(row, by, q[from..from + z.width], flipped, mut out[at..at + kept])
+                softmax_row(mut out[at..at + kept])
+            }
+        }
+        return out
+    }
+    let raw = Vec.filled<f32>(QUERY_BLOCK * z.keys, 0.0f32)
+    let scratch = gemm_scratch()
+    let (one_q, one_k) = (z.queries * z.width, z.keys * z.width)
+    for h in 0..z.heads {
+        let head_q = q[h * one_q..(h + 1) * one_q]
+        let head_k = k[h / z.times * one_k..(h / z.times + 1) * one_k]
+        let from: u64 = 0
+        while from < z.queries {
+            let rows = std.num.min(QUERY_BLOCK, z.queries - from)
+            let seen = causal_keeps(from + rows - 1, z.queries, z.keys)
+            std.slice.fill(mut raw[0..rows * seen], 0.0f32)
+            // `raw += q * transpose(k)`
+            matmul_grad_left(rows, seen, z.width, head_q[from * z.width..(from + rows) * z.width], head_k[0..seen * z.width], mut raw[0..rows * seen], mut scratch)
+            for r in 0..rows {
+                let kept = causal_keeps(from + r, z.queries, z.keys)
+                let at = (h * z.queries + from + r) * z.keys
+                scaled_into(by, raw[r * seen..r * seen + kept], mut out[at..at + kept])
+                softmax_row(mut out[at..at + kept])
+            }
+            from += rows
+        }
+    }
+    out
+}
+
+/// Adds to `dq` and `dk` the gradients of `causal_weights`, which gave `y`, from `g`, that of its result.
+priv fn causal_weights_back(z: WeightSizes, by: f32, q: [f32], k: [f32], y: [f32], g: [f32], mut dq: [f32], mut dk: [f32]) {
+    let raw = Vec.filled<f32>(QUERY_BLOCK * z.keys, 0.0f32)
+    let scratch = gemm_scratch()
+    let (one_q, one_k) = (z.queries * z.width, z.keys * z.width)
+    for h in 0..z.heads {
+        let (hq, hk) = (h * one_q, h / z.times * one_k)
+        let from: u64 = 0
+        while from < z.queries {
+            let rows = std.num.min(QUERY_BLOCK, z.queries - from)
+            let seen = causal_keeps(from + rows - 1, z.queries, z.keys)
+            for r in 0..rows {
+                let kept = causal_keeps(from + r, z.queries, z.keys)
+                let at = (h * z.queries + from + r) * z.keys
+                softmax_back_into(by, y[at..at + kept], g[at..at + kept], mut raw[r * seen..r * seen + kept])
+                std.slice.fill(mut raw[r * seen + kept..(r + 1) * seen], 0.0f32)
+            }
+            let (qa, qb) = (hq + from * z.width, hq + (from + rows) * z.width)
+            matmul_add(rows, seen, z.width, raw[0..rows * seen], k[hk..hk + seen * z.width], mut dq[qa..qb], mut scratch)
+            matmul_grad_right(rows, seen, z.width, raw[0..rows * seen], q[qa..qb], mut dk[hk..hk + seen * z.width], mut scratch)
+            from += rows
+        }
+    }
+}
+
+/// `out[i] = by * x[i]`
+priv fn scaled_into(by: f32, x: [f32], mut out: [f32]) {
+    let k = splat8(by)
+    map_lanes(x, mut out) { v => v * k }
+}
+
+/// `out = by * y * (g - dot(g, y))`: the gradient of `softmax(by * x)`, which gave `y`, for one row.
+priv fn softmax_back_into(by: f32, y: [f32], g: [f32], mut out: [f32]) {
+    let (k, mixed) = (splat8(by), splat8(dot(g, y)))
+    let i: u64 = 0
+    while i < y.len() {
+        store_partial(load_padded(y, i, 0.0f32) * (load_padded(g, i, 0.0f32) - mixed) * k, mut out, i)
+        i += LANES
+    }
+}

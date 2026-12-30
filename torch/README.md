@@ -106,6 +106,7 @@ in). Its `forward` takes `mut t: torch.Tape`. A layer that keeps state between c
 - `shapes.blood`: broadcasting, negative dimensions, and what is built from other operations
 - `losses.blood`: `cross_entropy`
 - `execute.blood`: how the CPU computes each `Op` and its gradient
+- `attention.blood`: how the CPU computes `causal_weights` and its gradient
 - `kernels.blood`: the SIMD loops, and which matrix products go to `gemm.blood`
 - `lanes.blood`: `exp`, `tanh`, `erfc` and sums 8 at a time, which activations, softmax, the loss
   and elementwise operations use

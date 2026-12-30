@@ -127,8 +127,12 @@ priv fn attend(a: Attention, mut t: torch.Tape, q: torch.Var, k: torch.Var, v: t
     let queries = qs[2]
     let keys = t.shape(k)[2]
     if !mask.keep.is_empty() && mask.keep.len() != batch * keys { fail torch.ShapeError.Mismatch { op: "attention mask", left: [batch, keys], right: [mask.keep.len()] } }
-    let all_k = t.repeat_heads(k, a.heads / a.kv_heads)?
     let all_v = t.repeat_heads(v, a.heads / a.kv_heads)?
+    if mask.causal && mask.keep.is_empty() {
+        let soft = t.causal_weights(q, k, 1.0f32 / qs[3].to_f32().sqrt())?
+        return mix(a, mut t, soft, all_v)?
+    }
+    let all_k = t.repeat_heads(k, a.heads / a.kv_heads)?
     let kt = t.transpose(all_k, 2, 3)?
     let raw = t.matmul(q, kt)?
     let scores = t.scale(raw, 1.0f32 / qs[3].to_f32().sqrt())
@@ -162,9 +166,15 @@ priv fn attend(a: Attention, mut t: torch.Tape, q: torch.Var, k: torch.Var, v: t
         let by = t.leaf(torch.Tensor.from_vec([batch, a.heads, queries, keys], move shown)?)
         soft = t.mul(soft, by)?
     }
+    mix(a, mut t, soft, all_v)?
+}
+
+/// The values of every head weighed by `soft`, with dropout, joined into `[batch, queries, width]`.
+priv fn mix(a: Attention, mut t: torch.Tape, soft: torch.Var, all_v: torch.Var) -> torch.Var fails { torch.ShapeError } {
     let weights = a.drop.forward(mut t, soft)?
     let mixed = t.matmul(weights, all_v)?
     let by_time = t.transpose(mixed, 1, 2)?
-    let joined = t.reshape(by_time, [batch.to_i64(), queries.to_i64(), (a.heads * qs[3]).to_i64()])?
+    let shape = t.shape(by_time).to_vec()
+    let joined = t.reshape(by_time, [shape[0].to_i64(), shape[1].to_i64(), (shape[2] * shape[3]).to_i64()])?
     a.out.forward(mut t, joined)?
 }

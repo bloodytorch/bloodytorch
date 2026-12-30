@@ -430,3 +430,26 @@ computing the loss and 9 to 10% in generation. An identical copy of the old buil
 
 `char_lm` with a Transformer, with rotary positions, dropout and experts, and with an LSTM and an RNN, saved the same
 bytes after 100 steps as before.
+
+## Causal attention that skips hidden keys
+
+The version of the section above, against the same with `Tape.causal_weights`, which `torch.models.Attention` now uses
+for causal attention without padding. It replaces six operations (repeat, transpose, product, scale, mask and
+softmax) and leaves out the keys that a query doesn't see. Both builds ran in random order, pinned to CPU 4. The
+fastest run and the median of the runs' fastest, in milliseconds:
+
+| Case | Runs | Before min | After min | Faster by | Before median | After median | Faster by |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| attention, 24 steps | 4 | 0.859 | 0.786 | 9% | 0.865 | 0.795 | 8% |
+| attention, 64 steps | 4 | 2.62 | 2.31 | 12% | 2.69 | 2.44 | 9% |
+| attention, 256 steps | 4 | 23.6 | 17.2 | 27% | 24.6 | 17.8 | 28% |
+| train w64-l2 | 20 | 16.6 | 16.5 | 1% | 18.3 | 18.3 | 0% |
+| train w256-l4 | 8 | 235 | 224 | 5% | 241 | 236 | 2% |
+| train w512-l6 | 3 | 1,159 | 1,058 | 9% | 1,227 | 1,275 | -4% |
+
+The attention cases include their four linear maps, forward and backward. Whole steps have only 64 tokens, where
+most time goes to linear maps, so they gain little, and w512 is too noisy to say. The model of 26,784 parameters
+stayed within 3%. The GPU takes the same time as before, within its variation between runs.
+
+A first version multiplied small heads one query and key at a time, and made that small model 8 to 14% slower. Heads
+below the small-product cutoff are now multiplied 8 keys at a time.

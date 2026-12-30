@@ -122,6 +122,13 @@ test "softmax and masks" {
     }
 }
 
+test "causal weights with their own keys, and with shared heads and earlier keys" {
+    provide { Cu } {
+        assert agrees([[2, 2, 3, 5], [2, 2, 3, 5]]) { mut t, move v => try t.causal_weights(v[0], v[1], 0.4f32) }?
+        assert agrees([[2, 4, 3, 5], [2, 2, 6, 5]]) { mut t, move v => try t.causal_weights(v[0], v[1], 0.4f32) }?
+    }
+}
+
 /// Whether both have NaN and infinities in the same places, and are close elsewhere.
 priv fn same_edges(a: [f32], b: [f32]) -> bool {
     if a.len() != b.len() { return false }

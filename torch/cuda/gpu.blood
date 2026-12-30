@@ -267,6 +267,15 @@ priv fn gather(mut g: Gpu, out: Buffer, a: Buffer, ids: [u64], width: u64, skip:
     g.device.launch(.GatherAdd, blocks(n), [out.ptr, a.ptr, u.ptr, s.ptr, r.ptr, n, width])?
 }
 
+/// The keys `k`, of shape `sk`, with each head repeated to match the queries' shape `sq`.
+priv fn repeated_heads(mut g: Gpu, k: Buffer, sq: [u64], sk: [u64]) -> Buffer needs { Cu } fails { CudaError } {
+    if sq[1] == sk[1] { return k }
+    let size = torch.numel(sk) / sk[1] * sq[1]
+    let out = g.fresh(size)?
+    g.device.launch(.Repeat, blocks(size), [out.ptr, k.ptr, size, sk[2] * sk[3], sq[1] / sk[1]])?
+    out
+}
+
 /// Runs every operation of `t`. The result has the memory of each node, parameters first.
 priv fn forward(mut g: Gpu, t: torch.Tape) -> Vec<Buffer> needs { Cu } fails { CudaError } {
     let v = g.weights.clone()
@@ -335,6 +344,20 @@ priv fn forward_node(mut g: Gpu, t: torch.Tape, op: torch.Op, id: u64, v: [Buffe
         .CausalMask(a) => {
             let s = shape_of(t, id)
             g.device.launch(.CausalMask, all, [o, v[a].ptr, n, s[s.len() - 2], s[s.len() - 1]])?
+        }
+        .CausalWeights { q, k, by } => {
+            // `out = softmax(causal_mask(by * q * transpose(k)))`, with `raw` for what comes before.
+            let (sq, sk) = (shape_of(t, q), shape_of(t, k))
+            let (heads, width) = (sq[0] * sq[1], sq[3])
+            let all_k = repeated_heads(mut g, v[k], sq, sk)?
+            let size = heads * width * sk[2]
+            let flat = g.fresh(size)?
+            g.device.launch(.Transpose, blocks(size), [flat.ptr, all_k.ptr, size, sk[2], 1, width, 1])?
+            let raw = g.zeros(n)?
+            g.device.launch(.MatmulAdd, all, [raw.ptr, v[q].ptr, flat.ptr, sq[2], width, sk[2], heads])?
+            g.device.launch(.Scale, all, [raw.ptr, raw.ptr, n, bits(by)])?
+            g.device.launch(.CausalMask, all, [raw.ptr, raw.ptr, n, sq[2], sk[2]])?
+            g.device.launch(.Softmax, n / sk[2], [o, raw.ptr, sk[2]])?
         }
         .Mask { a, keep } => {
             let k = g.numbers([if x { 1u64 } else { 0u64 } for x in keep])?
@@ -493,6 +516,23 @@ priv fn backward_node(mut g: Gpu, t: torch.Tape, op: torch.Op, id: u64, v: [Buff
         .CausalMask(a) => {
             let ga = grad_of(mut g, t, mut grads, a)?
             g.device.launch(.MaskBack, all, [ga, d, v[id].ptr, n])?
+        }
+        .CausalWeights { q, k, by } => {
+            let (sq, sk) = (shape_of(t, q), shape_of(t, k))
+            let (heads, width) = (sq[0] * sq[1], sq[3])
+            let all_k = repeated_heads(mut g, v[k], sq, sk)?
+            // The gradient of the scores. It is 0 where the weight is, so hidden keys get nothing.
+            let raw = g.zeros(n)?
+            g.device.launch(.SoftmaxBack, n / sk[2], [raw.ptr, d, v[id].ptr, sk[2]])?
+            g.device.launch(.Scale, all, [raw.ptr, raw.ptr, n, bits(by)])?
+            let gq = grad_of(mut g, t, mut grads, q)?
+            g.device.launch(.MatmulAdd, blocks(numel_of(t, q)), [gq, raw.ptr, all_k.ptr, sq[2], sk[2], width, heads])?
+            let size = heads * width * sk[2]
+            let gk = grad_of(mut g, t, mut grads, k)?
+            let times = size / std.num.max(numel_of(t, k), 1)
+            let to = if times == 1 { gk } else { g.zeros(size)?.ptr }
+            g.device.launch(.MatmulFlippedAdd, blocks(size), [to, raw.ptr, v[q].ptr, sk[2], sq[2], width, heads])?
+            if times != 1 { g.device.launch(.RepeatBack, blocks(size / times), [gk, to, size / times, sk[2] * width, times])? }
         }
         .Mask { a, .. } => {
             let ga = grad_of(mut g, t, mut grads, a)?

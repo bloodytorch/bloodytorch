@@ -247,6 +247,10 @@ priv fn compute(op: Op, shape: [u64], params: Option<view Params>, values: [Tens
             }
             out
         }
+        .CausalWeights { q, k, by } => {
+            let (vq, vk) = (node(params, values, q), node(params, values, k))
+            causal_weights(weight_sizes(vq.shape, vk.shape), by, vq.data, vk.data)
+        }
         .Mask { a, keep } => {
             let out = node(params, values, a).data.clone()
             for i in 0..out.len() {
@@ -503,6 +507,15 @@ priv fn backward_node(op: Op, id: u64, g: [f32], params: Option<view Params>, va
                     i += LANES
                 }
             }
+        }
+        .CausalWeights { q, k, by } => {
+            let (vq, vk) = (node(params, values, q), node(params, values, k))
+            // Apart while both are written: `q` and `k` can be the same node.
+            let dk = std.mem.take(mut grads[k])
+            let dq = if q == k { Vec.filled<f32>(vq.data.len(), 0.0f32) } else { std.mem.take(mut grads[q]) }
+            causal_weights_back(weight_sizes(vq.shape, vk.shape), by, vq.data, vk.data, node(params, values, id).data, g, mut dq, mut dk)
+            grads[k] = move dk
+            if q == k { axpy(1.0f32, dq, mut grads[k]) } else { grads[q] = move dq }
         }
         .Mask { a, keep } => {
             for i in 0..g.len() {
